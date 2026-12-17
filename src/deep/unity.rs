@@ -57,7 +57,11 @@ pub(super) fn objects(b: Vec<u8>, d: &mut Document, budget: Budget) -> Result<()
             43 => "Mesh",
             48 => "Shader",
             49 => "TextAsset",
+            74 => "AnimationClip",
             83 => "AudioClip",
+            213 => "Sprite",
+            224 => "RectTransform",
+            687078895 => "SpriteAtlas",
             114 => "MonoBehaviour",
             115 => "MonoScript",
             142 => "AssetBundle",
@@ -83,7 +87,34 @@ pub(super) fn objects(b: Vec<u8>, d: &mut Document, budget: Budget) -> Result<()
                 let pid = i64::from_le_bytes(slice(raw, i + 4, 8)?.try_into().unwrap());
                 links.push(format!("{file}#object:{pid}"));
             }
-        } else if matches!(id, 21 | 28 | 43 | 48 | 49 | 83 | 115 | 142) {
+        } else if matches!(id, 4 | 224 | 114)
+            && let Some(b) = f.bytes(o)
+        {
+            for at in [
+                Some(0),
+                match id {
+                    114 => Some(16),
+                    _ => word(b, 52)
+                        .ok()
+                        .filter(|&n| n <= 100000)
+                        .map(|n| 56 + 12 * n),
+                },
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Ok(ptr) = slice(b, at, 12) {
+                    let file = word(ptr, 0)?;
+                    let pid = i64::from_le_bytes(ptr[4..].try_into().unwrap());
+                    if pid != 0 {
+                        links.push(format!("{file}#object:{pid}"))
+                    }
+                }
+            }
+        } else if matches!(
+            id,
+            21 | 28 | 43 | 48 | 49 | 74 | 83 | 115 | 142 | 213 | 687078895
+        ) {
             name = f.name(o);
         }
         d.add(

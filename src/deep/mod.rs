@@ -1,18 +1,24 @@
 //! On-demand framework documents. All paths refer to archive members, never host files.
+#[cfg(feature = "unity")]
 mod geometry;
-pub use geometry::{Geometry, Material, SceneNode};
+#[cfg(feature = "unity")]
+pub use geometry::{FieldType, Geometry, Material, MeshData, SceneNode};
 mod catalog;
 pub use catalog::{Catalog, Control, Event, Operations, Record, Step, Target, Workspace};
 mod archive;
+mod export;
 mod flutter;
 mod framework;
+#[cfg(feature = "react")]
 mod js;
 mod managed;
 mod media;
+#[cfg(feature = "unity")]
 mod unity;
 mod views;
 use crate::{Inspector, Inventory};
 pub use framework::FlutterTree;
+#[cfg(feature = "media")]
 pub use media::Preview;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -40,6 +46,7 @@ fn utf(b: &[u8]) -> Result<&str> {
 }
 const MAX: usize = 250_000;
 /// Decode one function from an already loaded Hermes bundle.
+#[cfg(feature = "react")]
 pub fn decode_function(bundle: &[u8], index: usize) -> Result<Document> {
     js::disassemble(bundle, "HBC", index)
 }
@@ -65,7 +72,22 @@ pub struct Document {
     /// Unsupported details and partial results.
     pub diagnostics: Vec<String>,
     #[serde(skip)]
-    cost: usize,
+    pub(crate) cost: usize,
+}
+// Avoid allocating and serializing a temporary JSON string per row.
+fn json_cost(v: &Value) -> usize {
+    match v {
+        Value::Array(a) => 2 + a.iter().map(|x| 1 + json_cost(x)).sum::<usize>(),
+        Value::Object(m) => {
+            2 + m
+                .iter()
+                .map(|(k, x)| k.len() + 4 + json_cost(x))
+                .sum::<usize>()
+        }
+        Value::String(s) => s.len() + 2,
+        Value::Number(_) => 12,
+        _ => 5,
+    }
 }
 impl Document {
     fn add(
@@ -75,7 +97,7 @@ impl Document {
         fields: Value,
     ) -> Result<&mut Item> {
         let name = name.into();
-        self.cost += 192 + name.len() + fields.to_string().len() * 2;
+        self.cost += 192 + name.len() + json_cost(&fields) * 2;
         if self.items.len() >= MAX || self.cost > 128 << 20 {
             return Err("document record or storage limit".into());
         }
@@ -196,15 +218,20 @@ impl<'a> Session<'a> {
             if data.starts_with(b"PK") {
                 return archive::read(&data, child, self.budget.member).map(Cow::Owned);
             }
-            let bundle = unity::bundle(&data, self.budget)?;
-            let entry = bundle.entry(child).ok_or("missing UnityFS child")?;
-            if entry.size() > self.budget.member {
-                return Err("child exceeds member limit".into());
+            #[cfg(not(feature = "unity"))]
+            return Err("Unity support disabled".into());
+            #[cfg(feature = "unity")]
+            {
+                let bundle = unity::bundle(&data, self.budget)?;
+                let entry = bundle.entry(child).ok_or("missing UnityFS child")?;
+                if entry.size() > self.budget.member {
+                    return Err("child exceeds member limit".into());
+                }
+                return bundle
+                    .bytes(entry)
+                    .map(|slice| Cow::Owned(slice.to_vec()))
+                    .ok_or("bad child range".into());
             }
-            return bundle
-                .bytes(entry)
-                .map(|slice| Cow::Owned(slice.to_vec()))
-                .ok_or("bad child range".into());
         }
         match data {
             apkscope::zip::Data::Stored(slice) => Ok(Cow::Borrowed(slice)),
@@ -212,6 +239,7 @@ impl<'a> Session<'a> {
         }
     }
     /// Decode a PNG, JPEG, GIF or WebP preview. Return a PNG up to 512 pixels per side.
+    #[cfg(feature = "media")]
     pub fn thumbnail(&self, path: &str) -> Result<Vec<u8>> {
         let data = self.payload(path)?;
         let mut reader = image::ImageReader::new(std::io::Cursor::new(&data))
@@ -243,49 +271,7 @@ impl<'a> Session<'a> {
             return Ok(hit.clone());
         }
         let b = self.payload(path)?;
-        let mut d = Document {
-            path: path.into(),
-            cost: path.len() + 128,
-            ..Default::default()
-        };
-        let name = path.rsplit('/').next().unwrap_or("");
-        if b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06") {
-            archive::index(&b, &mut d)?;
-        } else if b.starts_with(b"UnityFS\0") {
-            unity::index(&b, &mut d, self.budget)?;
-        } else if name.ends_with(".xml") && b.starts_with(&[3, 0, 8, 0]) {
-            d.add(
-                "text",
-                name,
-                Value::String(media::binary_xml(&b, &self.inv.limits)?),
-            )?;
-        } else if name.ends_with(".dll") {
-            managed::mono(&b, &mut d)?;
-        } else if name == "global-metadata.dat" {
-            managed::il2cpp(&b, &mut d)?;
-        } else if b.starts_with(&0x1F1903C103BC1FC6u64.to_le_bytes()) {
-            js::hermes(&b, &mut d)?;
-        } else if name.ends_with(".map")
-            || name.ends_with(".js")
-            || name.ends_with(".jsbundle")
-            || name.ends_with(".bundle")
-        {
-            js::javascript(name, &b, &mut d)?;
-        } else if name.ends_with(".assets")
-            || name == "globalgamemanagers"
-            || is_level(name)
-            || unity::serialized(&b)
-        {
-            unity::objects(b.into_owned(), &mut d, self.budget)?;
-        } else {
-            flutter::asset(name, &b, &mut d)?;
-        }
-        d.cost += d
-            .items
-            .iter()
-            .flat_map(|r| &r.links)
-            .map(|s| s.len() + 24)
-            .sum::<usize>();
+        let d = parse_member(path, b, self.budget)?;
         let doc = Arc::new(d);
         if doc.cost <= self.budget.cache {
             let mut cache = self.cache.lock().unwrap();
@@ -395,6 +381,7 @@ impl<'a> Session<'a> {
         });
     }
     /// Disassemble a single Hermes function by table index.
+    #[cfg(feature = "react")]
     pub fn disassemble(&self, path: &str, index: usize) -> Result<Document> {
         js::disassemble(&self.payload(path)?, path, index)
     }
@@ -402,4 +389,81 @@ impl<'a> Session<'a> {
 fn is_level(name: &str) -> bool {
     name.strip_prefix("level")
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn parse_member(
+    path: &str,
+    b: std::borrow::Cow<'_, [u8]>,
+    budget: Budget,
+) -> Result<Document> {
+    #[cfg(not(feature = "unity"))]
+    let _ = budget;
+    let mut d = Document {
+        path: path.into(),
+        cost: path.len() + 128,
+        ..Default::default()
+    };
+    let name = path.rsplit('/').next().unwrap_or("");
+    if b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06") {
+        archive::index(&b, &mut d)?;
+    } else if b.starts_with(b"UnityFS\0") {
+        #[cfg(feature = "unity")]
+        unity::index(&b, &mut d, budget)?;
+        #[cfg(not(feature = "unity"))]
+        return Err("Unity support disabled".into());
+    } else if name.ends_with(".xml") && b.starts_with(&[3, 0, 8, 0]) {
+        d.add(
+            "text",
+            name,
+            Value::String(media::binary_xml(
+                &b,
+                &apkscope::Limits::NONE
+                    .with_xml_depth(128)
+                    .with_xml_nodes(200000)
+                    .with_string_bytes(1 << 20)
+                    .with_notes(32),
+            )?),
+        )?;
+    } else if name.ends_with(".dll") {
+        managed::mono(&b, &mut d)?;
+    } else if name == "global-metadata.dat" {
+        managed::il2cpp(&b, &mut d)?;
+    } else if b.starts_with(&0x1F1903C103BC1FC6u64.to_le_bytes()) {
+        #[cfg(feature = "react")]
+        js::hermes(&b, &mut d)?;
+        #[cfg(not(feature = "react"))]
+        return Err("Hermes support disabled".into());
+    } else if name.ends_with(".map")
+        || name.ends_with(".js")
+        || name.ends_with(".jsbundle")
+        || name.ends_with(".bundle")
+    {
+        #[cfg(feature = "react")]
+        js::javascript(name, &b, &mut d)?;
+        #[cfg(not(feature = "react"))]
+        return Err("JS support disabled".into());
+    } else if name.ends_with(".assets") || name == "globalgamemanagers" || is_level(name) || {
+        #[cfg(feature = "unity")]
+        {
+            unity::serialized(&b)
+        }
+        #[cfg(not(feature = "unity"))]
+        {
+            false
+        }
+    } {
+        #[cfg(feature = "unity")]
+        unity::objects(b.into_owned(), &mut d, budget)?;
+        #[cfg(not(feature = "unity"))]
+        return Err("Unity support disabled".into());
+    } else {
+        flutter::asset(name, &b, &mut d)?;
+    }
+    d.cost += d
+        .items
+        .iter()
+        .flat_map(|r| &r.links)
+        .map(|s| s.len() + 24)
+        .sum::<usize>();
+    Ok(d)
 }

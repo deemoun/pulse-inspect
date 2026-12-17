@@ -2,7 +2,7 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.6.0 is in local development under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
+Version 0.7.0 is in local development under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
 
 ## Try the CLI
 
@@ -16,7 +16,46 @@ cargo run --release --locked -- app.apk --json > report.json
 
 The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. The default JSON report contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
 
-## Explorer in 0.6.0
+## Desktop API in 0.7.0
+
+Use `PulseInspect` for a file on disk. Opening validates the ZIP directory and binary manifest. The reader expands each requested root entry into memory. Use `deep::Session` for nested paths such as `bundle!/level0` and Unity object views.
+
+```rust
+use pulse_inspect::{PulseInspect, InspectResult};
+
+fn summary(path: &std::path::Path) -> InspectResult<()> {
+    let mut apk = PulseInspect::builder()
+        .memory_limit_mb(128)
+        .parallelism(2)
+        .open(path)?;
+    let files = ["AndroidManifest.xml"];
+    let first = apk.index(&files, None)?;
+    let second = apk.index(&files, Some(&first))?;
+    assert_eq!(second.reused, 1);
+    Ok(())
+}
+```
+
+- `PulseInspect::open(path)` uses the defaults. Match `InspectError` variants with a wildcard for future additions. The older `Inspector` and `deep::Session` retain their existing errors.
+- `document` caches selected expensive documents. Inspect `cache_usage` or call `clear_cache`. The memory setting budgets inputs and retained documents. Decoder scratch space and caller-owned handles can increase process RSS.
+- Serialize `Index` with Serde for reuse across runs. Keep caches local and trusted. Reuse checks the schema, parser revision and SHA-256 of each expanded entry. Compare with `old.diff(&new)`. Framework footprint reports instead compare ZIP CRC and size for quick change hints.
+- Use `Builder::progress` and `Builder::cancellation` with a shared `deep::Control`. Progress callbacks can run on worker threads. Cancellation is cooperative between chunks and parsing stages. With feature `async`, `open_async` and `run_async` move blocking work onto Tokio's blocking pool.
+- For library clients set `default-features = false` and add the features you use. `full` enables `flutter`, `unity`, `native`, `media` and `react`. The default `cli` includes `full`. Existing clients that disabled defaults in 0.6 should explicitly enable `full` for the same readers. Rust 1.89 is the baseline. Optional `lottie` needs Rust 1.92 or later.
+
+```sh
+pulse-inspect app.apk --framework flutter
+pulse-inspect debug.apk --framework kernel
+pulse-inspect app.apk --framework unity
+cargo run --example lazy --no-default-features -- app.apk
+```
+
+**Flutter** — `flutter(true)` includes DEX plugin name candidates. Pass `false` to skip DEX. The report includes engine evidence, build hints, snapshot headers and package assets. `kernel::Kernel::parse` indexes single-component debug Kernel v60, including declarations, library dependencies, partial reads and package groups. Synthetic properties are field candidates. This reader cannot recover Dart source from release AOT. `localization_diff` compares flat string resources, `rive_header` reads version, ID and property keys, and `lottie_frame` renders a small asset-free animation to RGBA.
+
+**Unity** — `unity()` groups engines, assemblies, metadata and assets. Use `Document::assemblies` with `namespaces` for managed code. The existing IL2CPP layouts cover selected 24, 27, 29, 31 and 108 records. Check record widths before assuming support for another variant. `Session` adds `transform`, `behaviour` with caller-supplied aligned fields, `sprite` with local atlas lookup, `mesh_data` for inline float32 positions, normals and UV0, `material_properties`, `rotation_tracks` for uncompressed modern quaternion curves, and `waveform` for up to three seconds of supported audio. Texture previews include selected ASTC, ETC and BC formats. External atlases, arbitrary type trees and compressed animation curves remain outside this release.
+
+See [0.7 validation](VALIDATION-0.7.md), [the API example](examples/lazy.rs) and [the corpus checks](examples/frameworks.rs).
+
+## Explorer
 
 Use one `deep::Session` per APK. These views return data for a desktop client and work without a windowing toolkit.
 
@@ -218,7 +257,7 @@ Use `inspect_bytes(&bytes)` for data already in memory. The returned report owns
 - `detections` lists each technology once. A **possible** match has one marker family. A **likely** match has at least two. Each family contributes one example path, even if the same library ships for several ABIs. These are heuristics. A bundled SDK may be unused, renamed or distributed across split APKs. No matches means no recognized markers.
 - `native` exposes all library inspections. Use `report.libraries(abi)` and `report.dependents(abi, soname)` to filter them.
 - `components` lists component, version and source path. Multiple versions can come from the same file. The `versions` map retains individual META-INF version labels for callers of 0.1.
-- Flutter SDK candidates come from matching a known engine revision against a bundled table of 62 stable Flutter tags (3.32.0 through 3.50.3). Shared revisions return multiple candidates. Dart SDK banners are reported independently. Missing or custom revisions can leave the Flutter version unknown.
+- Flutter SDK candidates come from matching a known engine revision against a bundled table of 81 stable Flutter tags (3.22.0 through 3.50.3). Shared revisions return multiple candidates. Dart SDK banners are reported independently. Missing or custom revisions can leave the Flutter version unknown.
 - Unity labels come from UnityFS or serialized player headers. React Native detection recognizes the literal stable Kotlin ReactNativeVersion map when preserved. Hermes bytecode numbers are format revisions. Obfuscation, alternate layouts and prereleases can leave the framework version unknown.
 - Kotlin Coroutines, AndroidX, Room and Compose markers describe their own components. See [validation and sample releases](VALIDATION.md).
 
@@ -242,7 +281,7 @@ Use `--large-native` for engine-heavy APKs. It raises the per-ELF and aggregate 
 
 Optional version probes read up to 128 bytes per META-INF marker, 16 MiB per Unity file and 48 MiB for the Android bundle. JS probes cover up to 32 bundles and 64 MiB combined. PulseInspect examines at most 16 DEX files with a 32 MiB individual and 96 MiB combined budget. Large or unreadable optional sources may yield no version. ZIP sizes are declared values. CRC checks cover decoded data only. These budgets limit input sizes, not peak process memory.
 
-The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.6.0.
+The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.7.0.
 
 ## Development
 

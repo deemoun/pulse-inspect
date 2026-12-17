@@ -115,6 +115,7 @@ impl Session<'_> {
         Ok((code, location))
     }
     /// Resolve common Hermes operations to register-level pseudocode, retaining unhandled opcodes.
+    #[cfg(feature = "react")]
     pub fn readable(&self, path: &str, function: usize) -> Result<Document> {
         js::readable(&self.payload(path)?, path, function)
     }

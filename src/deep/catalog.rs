@@ -422,6 +422,7 @@ impl<F: FnMut(Event)> Operations<F> {
         })
     }
     /// Open the low-memory ELF view.
+    #[cfg(feature = "native")]
     pub fn library(
         &mut self,
         path: &Path,

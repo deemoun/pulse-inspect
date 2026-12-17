@@ -23,7 +23,7 @@ if __name__ == "__main__":
     def parts(v):
         return tuple(map(int, v.split(".")))
     tags = sorted((v for v in versions if re.fullmatch(r"3\.\d+\.\d+", v)
-                   and parts(v) >= (3, 32, 0)),key=parts)
+                   and parts(v) >= (3, 22, 0)),key=parts)
     if not tags:
         raise ValueError("No stable Flutter releases")
     with concurrent.futures.ThreadPoolExecutor(4) as pool:

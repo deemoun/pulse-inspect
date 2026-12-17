@@ -310,9 +310,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .value_parser(value_parser!(i64)),
         )
         .arg(Arg::new("diff-file").long("diff-file").requires("open"))
+        .arg(
+            Arg::new("framework")
+                .long("framework")
+                .value_parser(["flutter", "unity", "kernel"])
+                .help("Inspect Flutter with plugin candidates, Unity footprint or Dart Kernel v60"),
+        )
         .group(clap::ArgGroup::new("view").args([
-            "tree", "catalog", "dot", "abi-diff", "native", "compare", "explore", "graph", "sizes",
-            "top", "open", "search", "elf",
+            "tree",
+            "catalog",
+            "dot",
+            "abi-diff",
+            "native",
+            "compare",
+            "explore",
+            "graph",
+            "sizes",
+            "top",
+            "open",
+            "search",
+            "elf",
+            "framework",
         ]))
         .arg(
             Arg::new("large-native")
@@ -459,6 +477,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "thumbnail",
         ]))
         .get_matches();
+    if let Some(mode) = args.get_one::<String>("framework") {
+        let mut apk = pulse_inspect::PulseInspect::open(args.get_one::<PathBuf>("apk").unwrap())?;
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        match mode.as_str() {
+            "kernel" => serde_json::to_writer(
+                &mut out,
+                &pulse_inspect::kernel::Kernel::parse(
+                    &apk.read("assets/flutter_assets/kernel_blob.bin")?,
+                )?,
+            )?,
+            "flutter" => serde_json::to_writer(&mut out, &apk.flutter(true)?)?,
+            _ => serde_json::to_writer(&mut out, &apk.unity()?)?,
+        }
+        out.flush()?;
+        return Ok(());
+    }
     if let Some(path) = args.get_one::<String>("elf") {
         use pulse_inspect::code::{Isa, Native, Origin};
         if args.get_flag("paged") {
@@ -548,6 +582,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("missing ABI or library")?,
             )?;
         }
+        return Ok(());
+    }
+    if let Some(p) = args.get_one::<String>("open")
+        && !p.contains("!/")
+        && !args.contains_id("detail")
+    {
+        let mut apk = pulse_inspect::PulseInspect::open(args.get_one::<PathBuf>("apk").unwrap())?;
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        apk.export_json(p, &mut out)?;
+        writeln!(out)?;
+        out.flush()?;
         return Ok(());
     }
     if args.contains_id("open")

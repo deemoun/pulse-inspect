@@ -1,6 +1,8 @@
 //! Offline previews and generated-to-original source navigation.
 use super::*;
+#[cfg(feature = "unity")]
 use std::io::Cursor;
+#[cfg(feature = "unity")]
 use unity_bundle_assets::{SerializedFile, Texture2D};
 /// A position in a source map. Line and column numbers are zero-based.
 #[derive(Debug, Serialize)]
@@ -65,6 +67,7 @@ pub fn lookup(map: &[u8], line: u32, col: u32) -> Result<Option<SourcePosition>>
         name: name.map(str::to_owned),
     }))
 }
+#[cfg(feature = "unity")]
 fn sibling(path: &str, stream: &str) -> Result<String> {
     let filename = stream
         .rsplit('/')
@@ -86,11 +89,13 @@ impl Session<'_> {
     ) -> Result<Option<SourcePosition>> {
         lookup(&self.payload(path)?, line, col)
     }
+    #[cfg(feature = "unity")]
     pub(super) fn serialized_file(&self, path: &str) -> Result<SerializedFile> {
         SerializedFile::parse_with(self.read(path)?, unity::limits(self.budget))
             .map_err(|e| e.to_string())
     }
     /// Decode a Unity texture directly from the APK or its sibling resource. Returns PNG.
+    #[cfg(feature = "unity")]
     pub fn texture(&self, path: &str, id: i64) -> Result<Vec<u8>> {
         let f = self.serialized_file(path)?;
         let o = f
@@ -157,15 +162,34 @@ impl Session<'_> {
         {
             return Err("invalid texture dimensions or pixel limit".into());
         }
-        let rgba = if matches!(format, 34 | 45 | 46 | 47) {
+        let rgba = if matches!(format, 10 | 12 | 25..=27 | 34 | 45..=59) {
             let mut pixels = vec![0; (width * height) as usize];
-            let decode = match format {
-                34 => texture2ddecoder::decode_etc1,
-                45 => texture2ddecoder::decode_etc2_rgb,
-                46 => texture2ddecoder::decode_etc2_rgba1,
-                _ => texture2ddecoder::decode_etc2_rgba8,
-            };
-            decode(bytes, width as usize, height as usize, &mut pixels).map_err(str::to_string)?;
+            if format >= 48 {
+                let block = [4, 5, 6, 8, 10, 12][(format as usize - 48) % 6];
+                texture2ddecoder::decode_astc(
+                    bytes,
+                    width as usize,
+                    height as usize,
+                    block,
+                    block,
+                    &mut pixels,
+                )
+                .map_err(str::to_string)?;
+            } else {
+                let decode = match format {
+                    10 => texture2ddecoder::decode_bc1,
+                    12 => texture2ddecoder::decode_bc3,
+                    25 => texture2ddecoder::decode_bc7,
+                    26 => texture2ddecoder::decode_bc4,
+                    27 => texture2ddecoder::decode_bc5,
+                    34 => texture2ddecoder::decode_etc1,
+                    45 => texture2ddecoder::decode_etc2_rgb,
+                    46 => texture2ddecoder::decode_etc2_rgba1,
+                    _ => texture2ddecoder::decode_etc2_rgba8,
+                };
+                decode(bytes, width as usize, height as usize, &mut pixels)
+                    .map_err(str::to_string)?;
+            }
             let mut rgba = Vec::with_capacity(pixels.len() * 4);
             for row in pixels.chunks_exact(width as usize).rev() {
                 for pixel in row {
@@ -185,6 +209,7 @@ impl Session<'_> {
         Ok(out.into_inner())
     }
     /// Return a single Unity AudioClip as Ogg Vorbis or WAV preview data.
+    #[cfg(feature = "unity")]
     pub fn audio(&self, path: &str, id: i64) -> Result<Vec<u8>> {
         let f = self.serialized_file(path)?;
         let o = f

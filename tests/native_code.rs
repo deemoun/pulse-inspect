@@ -1,3 +1,4 @@
+#![cfg(feature = "native")]
 use pulse_inspect::code::*;
 use std::sync::Arc;
 fn elf() -> Vec<u8> {

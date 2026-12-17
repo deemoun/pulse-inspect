@@ -59,7 +59,7 @@ fn cstring(data: &[u8]) -> Option<(&str, &[u8])> {
     let len = data.iter().take(64).position(|b| *b == 0)?;
     Some((std::str::from_utf8(&data[..len]).ok()?, &data[len + 1..]))
 }
-fn unity(data: &[u8], bundle: bool) -> Option<String> {
+pub(crate) fn unity(data: &[u8], bundle: bool) -> Option<String> {
     let version = if bundle {
         if !data.starts_with(b"UnityFS\0") {
             return None;

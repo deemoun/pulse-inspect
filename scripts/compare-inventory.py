@@ -15,6 +15,12 @@ def main(root, old, new):
         path = root / (name + ".apk")
         versions = [[exe, path, "--json"] for exe in (old, new)]
         a, b = [json.loads(subprocess.check_output(cmd)) for cmd in versions]
+        if name == "old" and a != b:
+            extra = [c for c in b["components"] if c not in a["components"]]
+            if not extra or any(c["component"] not in {"Flutter SDK candidate", "Flutter engine revision"} for c in extra):
+                raise ValueError(extra)
+            print("Confirmed additional engine matches", extra, file=sys.stderr)
+            b["components"] = [c for c in b["components"] if c not in extra]
         if a != b:
             raise ValueError((name, [k for k in a if a[k] != b.get(k)]))
         del a, b

@@ -11,6 +11,9 @@
 #![warn(missing_docs)]
 
 mod analysis;
+mod api;
+pub use api::*;
+#[cfg(feature = "native")]
 pub mod code;
 pub mod deep;
 mod detect;
@@ -461,3 +464,10 @@ impl Inspector {
         })
     }
 }
+
+/// Flutter debug components.
+#[cfg(feature = "flutter")]
+pub mod kernel;
+
+#[cfg(any(feature = "unity", feature = "flutter"))]
+pub mod frameworks;

@@ -95,6 +95,30 @@ impl Header {
     }
 }
 pub(super) fn hermes(b: &[u8], d: &mut Document) -> Result<()> {
+    inventory(b, d, |d, name, fields| {
+        let label = d.items[name + 1].name.clone();
+        d.add(
+            "function",
+            label,
+            serde_json::to_value(fields).map_err(|e| e.to_string())?,
+        )?
+        .links
+        .push(format!("#string:{name}"));
+        Ok(())
+    })
+}
+#[derive(Serialize)]
+pub(super) struct FunctionFields {
+    bytes: usize,
+    index: usize,
+    offset: usize,
+    parameters_including_this: usize,
+}
+pub(super) fn inventory(
+    b: &[u8],
+    d: &mut Document,
+    mut record: impl FnMut(&mut Document, usize, FunctionFields) -> Result<()>,
+) -> Result<()> {
     let h = Header::parse(b)?;
     d.add("hermes",format!("HBC {}",h.version),json!({"functions":h.functions,"strings":h.strings,"entry":word(b,36)?,"debug_offset":word(b,104)?}))?;
     for i in 0..h.strings {
@@ -111,13 +135,16 @@ pub(super) fn hermes(b: &[u8], d: &mut Document) -> Result<()> {
         if label.len() > 8192 {
             return Err("function label limit".into());
         }
-        d.add(
-            "function",
-            label.clone(),
-            json!({"index":i,"offset":offset,"bytes":bytes,"parameters_including_this":params}),
-        )?
-        .links
-        .push(format!("#string:{name}"));
+        record(
+            d,
+            name,
+            FunctionFields {
+                bytes,
+                index: i,
+                offset,
+                parameters_including_this: params,
+            },
+        )?;
     }
     Ok(())
 }

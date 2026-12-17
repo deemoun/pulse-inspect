@@ -1,9 +1,11 @@
 //! Self-contained previews. Never resolve a host file or URL from an APK.
 use super::*;
+#[cfg(feature = "media")]
 use std::io::Cursor;
 /// A presentation-ready representation of one resource.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", content = "content")]
+#[cfg(feature = "media")]
 pub enum Preview {
     /// PNG image, including rendered font samples and vector images.
     Png(Vec<u8>),
@@ -38,6 +40,7 @@ pub(super) fn binary_xml(data: &[u8], limits: &apkscope::Limits) -> Result<Strin
         .map_err(|e| e.to_string())?;
     Ok(out.0)
 }
+#[cfg(feature = "media")]
 fn font(b: &[u8]) -> Result<Vec<u8>> {
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
     let f = FontRef::try_from_slice(b).map_err(|e| e.to_string())?;
@@ -72,6 +75,7 @@ fn font(b: &[u8]) -> Result<Vec<u8>> {
         .map_err(|e| e.to_string())?;
     Ok(out.into_inner())
 }
+#[cfg(feature = "media")]
 fn svg(b: &[u8]) -> Result<Vec<u8>> {
     use resvg::{tiny_skia, usvg};
     let options = usvg::Options {
@@ -91,6 +95,7 @@ fn svg(b: &[u8]) -> Result<Vec<u8>> {
     );
     pixels.encode_png().map_err(|e| e.to_string())
 }
+#[cfg(feature = "media")]
 fn audio(b: Vec<u8>) -> Result<Preview> {
     use symphonia::core::{audio::SampleBuffer, io::MediaSourceStream, probe::Hint};
     let m = MediaSourceStream::new(Box::new(Cursor::new(b)), Default::default());
@@ -138,6 +143,7 @@ fn audio(b: Vec<u8>) -> Result<Preview> {
         samples,
     })
 }
+#[cfg(feature = "media")]
 impl Session<'_> {
     /// Preview an archive member without a GUI or playback device.
     pub fn preview(&self, path: &str) -> Result<Preview> {
@@ -169,5 +175,27 @@ impl Session<'_> {
             }
             _ => Ok(Preview::Hex(b[..b.len().min(4096)].to_vec())),
         }
+    }
+}
+#[cfg(all(feature = "media", feature = "unity"))]
+impl Session<'_> {
+    /// Min/max envelopes over up to three seconds of decoded Unity audio.
+    pub fn waveform(&self, path: &str, id: i64, bins: usize) -> Result<Vec<[i16; 2]>> {
+        if !(1..=8192).contains(&bins) {
+            return Err("invalid waveform size".into());
+        }
+        let Preview::Audio {
+            samples, channels, ..
+        } = audio(self.audio(path, id)?)?
+        else {
+            return Err("invalid audio".into());
+        };
+        if channels == 0 || samples.is_empty() {
+            return Err("no samples".into());
+        }
+        Ok(samples
+            .chunks(samples.len().div_ceil(channels).div_ceil(bins) * channels)
+            .map(|part| [*part.iter().min().unwrap(), *part.iter().max().unwrap()])
+            .collect())
     }
 }

@@ -16,6 +16,18 @@ fn table(b: &[u8], i: usize, stride: usize) -> Result<&[u8]> {
     slice(b, word(b, i)?, n)
 }
 pub(super) fn il2cpp(b: &[u8], d: &mut Document) -> Result<()> {
+    metadata(b, d, |d, name, class, params| {
+        d.add("method", name, json!({"class":class,"params":params}))?
+            .links
+            .push(format!("#class:{class}"));
+        Ok(())
+    })
+}
+pub(super) fn metadata<'a>(
+    b: &'a [u8],
+    d: &mut Document,
+    mut record: impl FnMut(&mut Document, &'a str, usize, usize) -> Result<()>,
+) -> Result<()> {
     if word(b, 0)? != 0xfab11baf {
         return Err("invalid IL2CPP signature".into());
     }
@@ -77,13 +89,12 @@ pub(super) fn il2cpp(b: &[u8], d: &mut Document) -> Result<()> {
         if class >= num_types {
             return Err("invalid method owner".into());
         }
-        d.add(
-            "method",
+        record(
+            d,
             cstr(strings, word(m, 0)?)?,
-            json!({"class":class,"params":short(m,method_stride-2)?}),
-        )?
-        .links
-        .push(format!("#class:{class}"));
+            class,
+            short(m, method_stride - 2)?,
+        )?;
     }
     Ok(())
 }
@@ -250,5 +261,48 @@ impl Session<'_> {
         (start..start + n)
             .map(|i| Ok(cstr(strings, word(fields, i * 12)?)?.into()))
             .collect()
+    }
+}
+
+impl Document {
+    /// Group class row indices by Mono module or IL2CPP assembly row.
+    /// The result uses row IDs, retaining separate assemblies with the same display name.
+    pub fn assemblies(&self) -> BTreeMap<usize, Vec<usize>> {
+        let mut classes = Vec::new();
+        let mut groups = BTreeMap::new();
+        for (i, item) in self.items.iter().enumerate() {
+            if item.kind == "class" {
+                classes.push(i)
+            }
+        }
+        let mut remaining = classes.len();
+        for (i, item) in self.items.iter().enumerate() {
+            match item.kind {
+                "module" => {
+                    groups.insert(i, classes);
+                    break;
+                }
+                "assembly" => {
+                    let Some((start, n)) = item.fields["type_start"]
+                        .as_u64()
+                        .zip(item.fields["types"].as_u64())
+                    else {
+                        continue;
+                    };
+                    let n = n as usize;
+                    if n > remaining {
+                        continue;
+                    }
+                    if let Some(rows) =
+                        classes.get(start as usize..(start as usize).saturating_add(n))
+                    {
+                        groups.insert(i, rows.to_vec());
+                        remaining -= n;
+                    }
+                }
+                _ => {}
+            }
+        }
+        groups
     }
 }

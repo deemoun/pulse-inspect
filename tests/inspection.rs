@@ -729,6 +729,7 @@ fn codec_font_and_manifest_links() {
     assert!(s.open("bad/AssetManifest.bin").is_err());
 }
 #[test]
+#[cfg(feature = "react")]
 fn metro_maps_and_malformed_members() {
     let data=archive(&[("AndroidManifest.xml",&manifest()),("a.map",br#"{"version":3,"sources":["foo.ts"],"sourcesContent":["x"]}"#),("b.map",br#"{"version":3,"sections":[{"offset":{"line":0,"column":3},"map":{"version":3,"sources":["foo.ts"]}}]}"#),("a.js",b"__d(function(){return 1},42,[]);"),("bad.bundle",b"\xe5\xd1\x0b\xfb"),("kernel_blob.bin",b"asdf"),("level0",b"bad"),("test",b"UnityFS\0")]);
     let s = pulse_inspect::deep::Session::new(&data, Default::default()).unwrap();
@@ -776,6 +777,7 @@ fn il2cpp_class_method_links() {
     }
 }
 #[test]
+#[cfg(feature = "react")]
 fn hbc_reads_small_function_and_rejects_truncation() {
     for version in [89, 90, 93, 94, 95, 96] {
         let mut b = vec![0; 150];
@@ -888,12 +890,16 @@ fn flutter_translations_and_module_bytes() {
     assert!(s.flutter_tree().packages.contains_key("p"));
     assert_eq!(s.flutter_tree().locales["ru"], [path]);
     assert_eq!(s.translations(path).unwrap().len(), 1);
-    let (code, source) = s.module("app.js", "7", Some("app.js.map")).unwrap();
-    assert!(code.starts_with("__d("));
-    assert_eq!(source.unwrap().source, "index.ts");
-    assert!(s.module("app.js", "99", None).is_err());
+    #[cfg(feature = "react")]
+    {
+        let (code, source) = s.module("app.js", "7", Some("app.js.map")).unwrap();
+        assert!(code.starts_with("__d("));
+        assert_eq!(source.unwrap().source, "index.ts");
+        assert!(s.module("app.js", "99", None).is_err());
+    }
 }
 #[test]
+#[cfg(feature = "media")]
 fn previews_audio_xml_svg_and_binary() {
     use pulse_inspect::deep::*;
     let mut wav = b"RIFF".to_vec();
@@ -922,6 +928,7 @@ fn previews_audio_xml_svg_and_binary() {
     );
 }
 #[test]
+#[cfg(feature = "native")]
 fn paged_rejects_large_and_cancelled_members() {
     use pulse_inspect::code::*;
     let f = tempfile::NamedTempFile::new().unwrap();
@@ -937,5 +944,139 @@ fn paged_rejects_large_and_cancelled_members() {
     assert!(matches!(
         PagedElf::open(f.path(), "a.so", 8, |_, _| true),
         Err(Diagnostic::Invalid)
+    ));
+}
+
+fn facade_fixture() -> tempfile::NamedTempFile {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(&archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        (
+            "assets/flutter_assets/packages/demo/a.arb",
+            br#"{"en":"a","@note":{},"missing":"b"}"#,
+        ),
+        ("assets/b.arb", br#"{"en":"c","new":"d"}"#),
+        ("assets/bin/Data/demo.dll", b"invalid"),
+    ]))
+    .unwrap();
+    f
+}
+#[test]
+fn facade_incremental_and_schema() {
+    use pulse_inspect::*;
+    let f = facade_fixture();
+    let mut apk = PulseInspect::open(f.path()).unwrap();
+    assert_eq!(apk.entries().len(), 4);
+    assert!(matches!(apk.read("nope"), Err(InspectError::Missing(_))));
+    let files = ["AndroidManifest.xml"];
+    let index = apk.index(&files, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&index.members[files[0]].kinds).unwrap(),
+        serde_json::from_str::<serde_json::Value>(include_str!("golden/manifest.json")).unwrap()
+    );
+    let mut old: Index = serde_json::from_slice(&serde_json::to_vec(&index).unwrap()).unwrap();
+    assert_eq!(apk.index(&files, Some(&old)).unwrap().reused, 1);
+    old.schema += 1;
+    assert_eq!(apk.index(&files, Some(&old)).unwrap().reused, 0);
+    old.members.get_mut(files[0]).unwrap().digest.clear();
+    assert_eq!(old.diff(&index).changed, files);
+    assert_eq!(index.diff(&apk.index(&[], None).unwrap()).removed, files);
+    assert!(matches!(
+        PulseInspect::builder().memory_limit_mb(0).open(f.path()),
+        Err(InspectError::Limit)
+    ));
+}
+#[test]
+fn cancelled_while_reading() {
+    use pulse_inspect::*;
+    let f = facade_fixture();
+    let token = deep::Control::default();
+    let result = PulseInspect::builder()
+        .cancellation(token.clone())
+        .progress(move |s| {
+            if matches!(s, Stage::Reading(..)) {
+                token.cancel()
+            }
+        })
+        .open(f.path());
+    assert!(matches!(result, Err(InspectError::Cancelled)));
+}
+#[cfg(feature = "async")]
+#[test]
+fn async_inspection() {
+    use pulse_inspect::*;
+    let f = facade_fixture();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let apk = PulseInspect::builder().open_async(f.path()).await.unwrap();
+            let (_, b) = apk
+                .run_async(|a| a.read("AndroidManifest.xml"))
+                .await
+                .unwrap();
+            assert_eq!(b, manifest())
+        });
+}
+#[cfg(feature = "flutter")]
+#[test]
+fn flutter_assets() {
+    use pulse_inspect::*;
+    let f = facade_fixture();
+    let mut apk = PulseInspect::open(f.path()).unwrap();
+    let r = apk.flutter(true).unwrap();
+    assert_eq!(r.packages["demo"].len(), 1);
+    let delta = apk
+        .localization_diff(&r.packages["demo"][0], "assets/b.arb")
+        .unwrap();
+    assert_eq!(delta.added, ["new"]);
+    assert_eq!(delta.removed, ["missing"]);
+    assert_eq!(delta.changed, ["en"]);
+    assert_eq!(
+        frameworks::rive_header(b"RIVE\x07\0\x01\x81\x01\0").unwrap(),
+        (7, 0, 1, vec![129])
+    );
+    assert!(frameworks::rive_header(b"RIVE\x07").is_err());
+    assert!(kernel::Kernel::parse(&[0; 80]).is_err());
+}
+#[cfg(feature = "unity")]
+#[test]
+fn deferred_unity() {
+    let f = facade_fixture();
+    let mut apk = pulse_inspect::PulseInspect::open(f.path()).unwrap();
+    assert_eq!(apk.unity().unwrap().sizes["assemblies"], 7);
+    assert!(apk.document("assets/bin/Data/demo.dll").is_err());
+}
+#[cfg(feature = "lottie")]
+#[test]
+fn lottie_rgba() {
+    let frame = pulse_inspect::frameworks::lottie_frame(
+        r#"{"v":"5.7.0","fr":30,"ip":0,"op":30,"w":16,"h":16,"layers":[]}"#,
+        0.,
+    )
+    .unwrap();
+    assert_eq!(frame.pixels.len(), 16 * 16 * 4)
+}
+
+#[test]
+fn streamed_json_matches_document() {
+    let f = facade_fixture();
+    let mut apk = pulse_inspect::PulseInspect::open(f.path()).unwrap();
+    let mut buf = vec![];
+    apk.export_json("AndroidManifest.xml", &mut buf).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&*apk.document("AndroidManifest.xml").unwrap()).unwrap(),
+        buf
+    );
+    apk.clear_cache();
+    assert_eq!(apk.cache_usage(), (0, 0));
+}
+#[test]
+fn facade_rejects_ambiguous_paths() {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(&apk(&["assets/../invalid"])).unwrap();
+    assert!(matches!(
+        pulse_inspect::PulseInspect::open(f.path()),
+        Err(pulse_inspect::InspectError::Invalid(_))
     ));
 }

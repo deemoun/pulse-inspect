@@ -1,0 +1,17 @@
+[package]
+name="pulse-inspect-fuzz"
+version="0.0.0"
+edition="2024"
+publish=false
+[package.metadata]
+cargo-fuzz=true
+[dependencies]
+libfuzzer-sys="0.4"
+pulse-inspect={path="..",default-features=false,features=["flutter"]}
+[[bin]]
+name="headers"
+path="fuzz_targets/headers.rs"
+test=false
+doc=false
+bench=false
+[workspace]
