@@ -744,60 +744,64 @@ fn metro_maps_and_malformed_members() {
 }
 #[test]
 fn il2cpp_class_method_links() {
-    let mut b = vec![0; 512];
-    for (p, n) in [
-        (0, 0xfab11bafu32),
-        (4, 29),
-        (24, 192),
-        (28, 14),
-        (48, 256),
-        (52, 32),
-        (160, 300),
-        (164, 88),
-        (168, 400),
-        (172, 40),
-        (256, 4),
-        (300, 2),
-        (400, 0),
-        (412, 1),
-    ] {
-        b[p..p + 4].copy_from_slice(&n.to_le_bytes());
+    for version in [24, 27, 29, 31] {
+        let mut b = vec![0; 512];
+        for (p, n) in [
+            (0, 0xfab11bafu32),
+            (4, version),
+            (24, 192),
+            (28, 14),
+            (48, 256),
+            (52, if version == 31 { 36 } else { 32 }),
+            (160, 300),
+            (164, if version == 24 { 92 } else { 88 }),
+            (168, 400),
+            (172, 40),
+            (256, 4),
+            (300, 2),
+            (400, 0),
+            (412, 1),
+        ] {
+            b[p..p + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        b[192..198].copy_from_slice(b"A\0B\0C\0");
+        let data = archive(&[
+            ("AndroidManifest.xml", &manifest()),
+            ("global-metadata.dat", &b),
+        ]);
+        let s = pulse_inspect::deep::Session::new(&data, Default::default()).unwrap();
+        let doc = s.open("global-metadata.dat").unwrap();
+        assert_eq!(doc.items[3].name, "C");
+        assert_eq!(doc.resolve(&doc.items[3].links[0]).unwrap().name, "B");
     }
-    b[192..198].copy_from_slice(b"A\0B\0C\0");
-    let data = archive(&[
-        ("AndroidManifest.xml", &manifest()),
-        ("global-metadata.dat", &b),
-    ]);
-    let s = pulse_inspect::deep::Session::new(&data, Default::default()).unwrap();
-    let doc = s.open("global-metadata.dat").unwrap();
-    assert_eq!(doc.items[3].name, "C");
-    assert_eq!(doc.resolve(&doc.items[3].links[0]).unwrap().name, "B");
 }
 #[test]
 fn hbc_reads_small_function_and_rejects_truncation() {
-    let mut b = vec![0; 150];
-    b[..8].copy_from_slice(&0x1F1903C103BC1FC6u64.to_le_bytes());
-    b[8] = 96;
-    b[32] = 150;
-    b[40] = 1;
-    b[52] = 1;
-    b[60] = 1;
-    b[128] = 149;
-    b[132] = 1;
-    b[147] = 1;
-    b[148] = b'x';
-    let raw = archive(&[
-        ("AndroidManifest.xml", &manifest()),
-        ("a.bundle", &b),
-        ("bad.bundle", &b[..146]),
-    ]);
-    let s = pulse_inspect::deep::Session::new(&raw, Default::default()).unwrap();
-    let doc = s.open("a.bundle").unwrap();
-    assert_eq!(doc.resolve("#string:0").unwrap().name, "x");
-    assert_eq!(
-        s.disassemble("a.bundle", 0).unwrap().items[0].name,
-        "Unreachable"
-    );
-    assert!(s.disassemble("a.bundle", 1).is_err());
-    assert!(s.open("bad.bundle").is_err());
+    for version in [89, 90, 93, 94, 95, 96] {
+        let mut b = vec![0; 150];
+        b[..8].copy_from_slice(&0x1F1903C103BC1FC6u64.to_le_bytes());
+        b[8] = version;
+        b[32] = 150;
+        b[40] = 1;
+        b[52] = 1;
+        b[60] = 1;
+        b[128] = 149;
+        b[132] = 1;
+        b[147] = 1;
+        b[148] = b'x';
+        let raw = archive(&[
+            ("AndroidManifest.xml", &manifest()),
+            ("a.bundle", &b),
+            ("bad.bundle", &b[..146]),
+        ]);
+        let s = pulse_inspect::deep::Session::new(&raw, Default::default()).unwrap();
+        let doc = s.open("a.bundle").unwrap();
+        assert_eq!(doc.resolve("#string:0").unwrap().name, "x");
+        assert_eq!(
+            s.disassemble("a.bundle", 0).unwrap().items[0].name,
+            "Unreachable"
+        );
+        assert!(s.disassemble("a.bundle", 1).is_err());
+        assert!(s.open("bad.bundle").is_err());
+    }
 }

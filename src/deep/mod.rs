@@ -3,6 +3,7 @@ mod flutter;
 mod js;
 mod managed;
 mod unity;
+mod views;
 use crate::{Inspector, Inventory};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,6 +13,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+pub use views::{SourcePosition, lookup};
 type Result<T> = std::result::Result<T, String>;
 fn word(b: &[u8], i: usize) -> Result<usize> {
     Ok(u32::from_le_bytes(slice(b, i, 4)?.try_into().unwrap()) as usize)
@@ -28,7 +30,7 @@ fn utf(b: &[u8]) -> Result<&str> {
     std::str::from_utf8(b).map_err(|e| e.to_string())
 }
 const MAX: usize = 250_000;
-/// Decode one function from an already loaded Hermes v96 bundle.
+/// Decode one function from an already loaded Hermes bundle.
 pub fn decode_function(bundle: &[u8], index: usize) -> Result<Document> {
     js::disassemble(bundle, "HBC", index)
 }
@@ -373,7 +375,7 @@ impl<'a> Session<'a> {
             }
         });
     }
-    /// Disassemble a single Hermes v96 function by table index.
+    /// Disassemble a single Hermes function by table index.
     pub fn disassemble(&self, path: &str, index: usize) -> Result<Document> {
         js::disassemble(&self.payload(path)?, path, index)
     }

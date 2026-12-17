@@ -2,11 +2,11 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.4.0 is local development work. The package has `publish = false`. No distribution license has been selected.
+Version 0.5.0 is local development work. The package has `publish = false`. No distribution license has been selected.
 
 ## Try the CLI
 
-From the repository root, with stable Rust and Cargo installed, run:
+From the repository root, with stable Rust, Cargo and a C toolchain installed, run:
 
 ```sh
 cargo run --release --locked -- app.apk
@@ -16,7 +16,47 @@ cargo run --release --locked -- app.apk --json > report.json
 
 The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. The default JSON report contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
 
-## Deep analysis in 0.4.0
+## Native Explorer in 0.5.0
+
+Open one library directly from an APK. The first command lists the ELF sections and segments, dependencies, framework role and symbol counts. For code, use the decimal offset of an executable section or a known function address. Use the returned `next` offset for subsequent pages.
+
+```sh
+pulse-inspect app.apk --elf lib/arm64-v8a/libapp.so
+pulse-inspect app.apk --elf lib/arm64-v8a/libapp.so --symbol-query Dart
+pulse-inspect app.apk --elf lib/arm64-v8a/libapp.so --offset "$OFFSET" --count 50
+pulse-inspect app.apk --elf lib/arm64-v8a/libapp.so --va "$ADDRESS" --count 50
+pulse-inspect app.apk --elf lib/arm64-v8a/libapp.so --hex 0 --count 16
+```
+
+ARM64, ARM/Thumb, x86, x86-64 and RISC-V use the ELF machine and class. ARM32 mapping symbols distinguish code from data when available. Pass `--isa thumb` or `--isa arm` for stripped ARM32 libraries. Unsupported bytes are shown as raw data. Add `--large-native` for selected libraries between 64 and 192 MiB.
+
+```rust
+use pulse_inspect::code::Native;
+
+fn first_page(apk: &str, member: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let lib = Native::from_apk(apk, member, 64 << 20)?;
+    let text = lib.sections.iter().find(|s| s.name == ".text").ok_or("no .text")?;
+    let page = lib.page(text.offset, None, 100)?;
+    for row in &page.rows {
+        println!("{:#x}  {}", row.address, row.text);
+    }
+    Ok(())
+}
+```
+
+For a desktop client, `Arc<Native>::spawn` schedules one page. Cancel stale jobs and persist `Navigation` alongside the APK identity. A page holds up to 4,096 rows. The LRU retains up to 16 pages and 8,192 rows. The ELF reader opens only the requested ZIP member and keeps its full contents in memory. Use the inventory API for APK-wide checks.
+
+Unity previews write new files only. Supply the object ID from the asset inventory. Source map coordinates start at zero.
+
+```sh
+pulse-inspect game.apk --open assets/bin/Data/sharedassets11.assets --texture 3 --preview icon.png
+pulse-inspect game.apk --open assets/bin/Data/sharedassets14.assets --audio 2 --preview clip.ogg
+pulse-inspect app.apk --open assets/public/js/code-editor.js.map --position 1:50
+```
+
+See [decoder comparisons, tested formats, benchmarks and limits](NATIVE-VALIDATION.md).
+
+## Deep analysis
 
 Use a session when opening one member at a time. Ordinary reports keep schema 3. Deep commands produce a separate JSON document with a path, typed records and diagnostics. They never run the application.
 
@@ -55,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- |
 | Flutter | Binary StandardMessageCodec asset maps and JSON manifests, font families and variants, gzip license sections and package names, VM and isolate snapshot headers, feature flags and build-mode candidates, Kernel component and library offsets. |
 | Unity | UnityFS directories and nested files, SerializedFile versions and object IDs, scene GameObjects and component links, asset names, class IDs and sizes for textures, audio, materials and text. Mono PE/CLI type and method names, IL2CPP image, namespace, class and method inventories. |
-| React Native | Hermes v96 headers, function metadata, UTF-8/UTF-16 string tables and single-function disassembly. Metro text modules and indexed RAM records, formatted JS, source map v3 paths and embedded sources including indexed maps. |
+| React Native | Hermes v89, v90 and v93–96 headers, function metadata, UTF-8/UTF-16 string tables and single-function disassembly. Metro text modules and indexed RAM records, formatted JS, source map v3 paths and embedded sources including indexed maps. |
 | Resources | UTF-8 text, JSON and ARB, PNG/JPEG/GIF/WebP thumbnails, raw payload export. |
 
 ### GUI integration
@@ -69,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Compatibility
 
-Build modes are inferred from Kernel and snapshot flags. A profile candidate needs further verification. The Kernel reader indexes libraries without reconstructing Dart source. Unity scene reading targets modern little-endian player data. Mono supports compressed metadata tables. IL2CPP supports fixed v27/v29 records and the tested compact v108 layout (72-byte types, 32-byte methods, 54-byte images). Other layouts may return a diagnostic. Asset browsing lists serialized records without rendering Unity scenes. Hermes disassembly targets v96 only. Source maps recover available paths and sources without fetching remote URLs or translating instruction locations. The session supports one UnityFS nesting level.
+Build modes are inferred from Kernel and snapshot flags. A profile candidate needs further verification. The Kernel reader indexes libraries without reconstructing Dart source. Unity scene reading targets modern little-endian player data. Mono supports compressed metadata tables. IL2CPP supports selected fixed v24/v27/v29/v31 records and the tested compact v108 layout (72-byte types, 32-byte methods, 54-byte images). Other layouts may return a diagnostic. Asset browsing lists serialized records without rendering Unity scenes. Source map lookup resolves generated line and column pairs offline. The session supports one UnityFS nesting level.
 
 See [validation and benchmark results](DEEP-VALIDATION.md) and the [Rust verification example](examples/deep.rs).
 
@@ -164,7 +204,7 @@ Use `--large-native` for engine-heavy APKs. It raises the per-ELF and aggregate 
 
 Optional version probes read up to 128 bytes per META-INF marker, 16 MiB per Unity file and 48 MiB for the Android bundle. JS probes cover up to 32 bundles and 64 MiB combined. PulseInspect examines at most 16 DEX files with a 32 MiB individual and 96 MiB combined budget. Large or unreadable optional sources may yield no version. ZIP sizes are declared values. CRC checks cover decoded data only. These budgets limit input sizes, not peak process memory.
 
-The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.4.0.
+The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.5.0.
 
 ## Development
 

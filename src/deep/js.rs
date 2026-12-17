@@ -1,9 +1,10 @@
 use super::*;
-use hermes_rs::{InstructionParser, v96};
+use hermes_rs::{InstructionParser, v89, v90, v93, v94, v95, v96};
 use oxc_ast::ast::CallExpression;
 use oxc_ast_visit::{Visit, walk};
 
 struct Header {
+    version: usize,
     functions: usize,
     strings: usize,
     table: usize,
@@ -13,8 +14,10 @@ struct Header {
 }
 impl Header {
     fn parse(b: &[u8]) -> Result<Self> {
-        if !b.starts_with(&0x1F1903C103BC1FC6u64.to_le_bytes()) || word(b, 8)? != 96 {
-            return Err("expected Hermes bytecode v96".into());
+        if !b.starts_with(&0x1F1903C103BC1FC6u64.to_le_bytes())
+            || !matches!(word(b, 8)?, 89 | 90 | 93..=96)
+        {
+            return Err("unsupported HBC (expected 89, 90, 93–96)".into());
         }
         if word(b, 32)? != b.len() || b.len() > u32::MAX as usize {
             return Err("HBC size mismatch".into());
@@ -30,6 +33,7 @@ impl Header {
         let len = word(b, 60)?;
         slice(b, pool, len)?;
         Ok(Self {
+            version: word(b, 8)?,
             functions,
             strings,
             table,
@@ -92,7 +96,7 @@ impl Header {
 }
 pub(super) fn hermes(b: &[u8], d: &mut Document) -> Result<()> {
     let h = Header::parse(b)?;
-    d.add("hermes","HBC 96",json!({"functions":h.functions,"strings":h.strings,"entry":word(b,36)?,"debug_offset":word(b,104)?}))?;
+    d.add("hermes",format!("HBC {}",h.version),json!({"functions":h.functions,"strings":h.strings,"entry":word(b,36)?,"debug_offset":word(b,104)?}))?;
     for i in 0..h.strings {
         d.add("string", h.string(b, i)?, json!(i))?;
     }
@@ -128,17 +132,32 @@ pub(super) fn disassemble(b: &[u8], path: &str, index: usize) -> Result<Document
     let mut pc = 0;
     while pc < n {
         let op = code[pc];
-        let name = v96::op_to_str(op);
-        if name == "unknown" {
-            return Err(format!("unknown opcode {op} at {pc}"));
+        macro_rules! read_op {
+            ($module:ident) => {{
+                let name = $module::op_to_str(op);
+                if name == "unknown" {
+                    return Err(format!("unknown opcode {op} at {pc}"));
+                }
+                let size = $module::op_to_instr(op).size();
+                let raw = slice(code, pc, size)?;
+                let ins =
+                    $module::Instruction::deserialize(&mut std::io::Cursor::new(&raw[1..]), op);
+                (name, size, format!("{ins:?}"))
+            }};
         }
-        let size = v96::op_to_instr(op).size();
-        let raw = slice(code, pc, size)?;
-        let ins = v96::Instruction::deserialize(&mut std::io::Cursor::new(&raw[1..]), op);
+        let (name, size, decoded) = match h.version {
+            89 => read_op!(v89),
+            90 => read_op!(v90),
+            93 => read_op!(v93),
+            94 => read_op!(v94),
+            95 => read_op!(v95),
+            96 => read_op!(v96),
+            _ => return Err("unsupported HBC".into()),
+        };
         doc.add(
             "instruction",
             name,
-            json!({"offset":pc,"bytes":size,"decoded":format!("{ins:?}")}),
+            json!({"offset":pc,"bytes":size,"decoded":decoded}),
         )?;
         pc += size;
     }

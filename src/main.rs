@@ -250,7 +250,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .help("Show progress on stderr"),
         )
         .group(clap::ArgGroup::new("view").args([
-            "native", "compare", "explore", "graph", "sizes", "top", "open", "search",
+            "native", "compare", "explore", "graph", "sizes", "top", "open", "search", "elf",
         ]))
         .arg(
             Arg::new("large-native")
@@ -276,7 +276,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .long("function")
                 .requires("open")
                 .value_parser(value_parser!(usize))
-                .help("Decode one HBC v96 function"),
+                .help("Decode one Hermes function"),
         )
         .arg(
             Arg::new("export")
@@ -306,7 +306,130 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .value_parser(value_parser!(PathBuf))
                 .help("Write a PNG preview to a new file"),
         )
+        .arg(
+            Arg::new("elf")
+                .long("elf")
+                .value_name("MEMBER")
+                .help("Stream one ELF and emit its native overview"),
+        )
+        .arg(
+            Arg::new("offset")
+                .long("offset")
+                .requires("elf")
+                .value_parser(value_parser!(u64))
+                .help("Decode at a decimal file offset"),
+        )
+        .arg(
+            Arg::new("va")
+                .long("va")
+                .requires("elf")
+                .value_parser(value_parser!(u64))
+                .help("Decode at a decimal virtual address"),
+        )
+        .arg(
+            Arg::new("isa")
+                .long("isa")
+                .requires("elf")
+                .value_parser(["arm", "thumb"])
+                .help("Override ARM32 instruction state"),
+        )
+        .arg(
+            Arg::new("count")
+                .long("count")
+                .requires("elf")
+                .value_parser(value_parser!(usize))
+                .help("Maximum page size, default 100"),
+        )
+        .arg(
+            Arg::new("symbols")
+                .id("symbol-query")
+                .long("symbol-query")
+                .requires("elf")
+                .help("Find symbols by raw or demangled name"),
+        )
+        .arg(
+            Arg::new("hex")
+                .long("hex")
+                .requires("elf")
+                .value_parser(value_parser!(u64))
+                .help("Show raw bytes at a file offset"),
+        )
+        .group(clap::ArgGroup::new("elf-mode").args(["va", "offset", "symbol-query", "hex"]))
+        .arg(
+            Arg::new("position")
+                .long("position")
+                .requires("open")
+                .value_name("LINE:COLUMN")
+                .help("Resolve zero-based generated coordinates"),
+        )
+        .arg(
+            Arg::new("texture")
+                .long("texture")
+                .requires("preview")
+                .value_parser(value_parser!(i64))
+                .help("Preview Unity Texture2D by path ID"),
+        )
+        .arg(
+            Arg::new("audio")
+                .long("audio")
+                .requires("preview")
+                .value_parser(value_parser!(i64))
+                .help("Preview Unity AudioClip by path ID"),
+        )
+        .group(clap::ArgGroup::new("media").args(["texture", "audio"]))
+        .arg(
+            Arg::new("preview")
+                .long("preview")
+                .requires_all(["open", "media"])
+                .value_parser(value_parser!(PathBuf))
+                .help("New PNG, Ogg or WAV file"),
+        )
+        .group(clap::ArgGroup::new("detail").args([
+            "position",
+            "preview",
+            "function",
+            "export",
+            "thumbnail",
+        ]))
         .get_matches();
+    if let Some(path) = args.get_one::<String>("elf") {
+        use pulse_inspect::code::{Isa, Native, Origin};
+        let lib = Native::from_apk(
+            args.get_one::<PathBuf>("apk").unwrap(),
+            path,
+            if args.get_flag("large-native") {
+                192 << 20
+            } else {
+                64 << 20
+            },
+        )?;
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        let count = args.get_one::<usize>("count").copied().unwrap_or(100);
+        let mode = args
+            .get_one::<String>("isa")
+            .map(|v| if v == "thumb" { Isa::Thumb } else { Isa::Arm });
+        if let Some(off) = args.get_one::<u64>("hex") {
+            serde_json::to_writer(&mut out, lib.hex(*off, count)?)?;
+        } else if let Some(q) = args.get_one::<String>("symbol-query") {
+            serde_json::to_writer(&mut out, &lib.find(q, false, 0, count))?;
+        } else if args.contains_id("va") || args.contains_id("offset") {
+            let offset = if let Some(va) = args.get_one::<u64>("va") {
+                lib.offset(*va).ok_or("unmapped address")?
+            } else {
+                *args.get_one::<u64>("offset").unwrap()
+            };
+            serde_json::to_writer(&mut out, lib.page(offset, mode, count)?.as_ref())?;
+        } else {
+            let dwarf = lib.dwarf(count);
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({"header":lib.header,"framework":lib.framework(path),"segments":lib.segments,"sections":lib.sections,"functions":lib.symbols.iter().filter(|s|s.function&&s.origin!=Origin::Import).count(),"symbols":lib.symbols.len(),"imports":lib.symbols.iter().filter(|s|s.origin==Origin::Import).count(),"exports":lib.symbols.iter().filter(|s|s.origin==Origin::Export).count(),"dwarf":dwarf}),
+            )?;
+        }
+        writeln!(out)?;
+        out.flush()?;
+        return Ok(());
+    }
     if args.contains_id("open") || args.contains_id("search") {
         use std::io::Read;
         let file = std::fs::File::open(args.get_one::<PathBuf>("apk").unwrap())?;
@@ -319,6 +442,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let session = pulse_inspect::deep::Session::new(&b, Default::default())?;
         let mut out = io::BufWriter::new(io::stdout().lock());
         if let Some(p) = args.get_one::<String>("open") {
+            if let Some(pos) = args.get_one::<String>("position") {
+                let (line, col) = pos.split_once(':').ok_or("expected LINE:COLUMN")?;
+                serde_json::to_writer(
+                    &mut out,
+                    &session.source_position(p, line.parse()?, col.parse()?)?,
+                )?;
+                writeln!(out)?;
+                out.flush()?;
+                return Ok(());
+            }
+            if let Some(dest) = args.get_one::<PathBuf>("preview") {
+                let bytes = if let Some(id) = args.get_one::<i64>("texture") {
+                    session.texture(p, *id)?
+                } else {
+                    session.audio(p, *args.get_one::<i64>("audio").unwrap())?
+                };
+                std::fs::File::create_new(dest)?.write_all(&bytes)?;
+                return Ok(());
+            }
             if let Some(dest) = args.get_one::<PathBuf>("thumbnail") {
                 let png = session.thumbnail(p)?;
                 std::fs::File::create_new(dest)?.write_all(&png)?;

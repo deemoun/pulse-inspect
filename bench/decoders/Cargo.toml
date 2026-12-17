@@ -1,0 +1,11 @@
+[package]
+name = "pulse-decoder-comparison"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+capstone = { version = "0.14", default-features = false, features = ["std","full","arch_arm","arch_arm64","arch_x86","arch_riscv"] }
+iced-x86 = { version="1.22",default-features=false,features=["std","decoder","intel"] }
+yaxpeax-arm = "0.5"
+yaxpeax-arch = "0.3"

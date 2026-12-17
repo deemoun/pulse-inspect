@@ -20,7 +20,7 @@ pub(super) fn il2cpp(b: &[u8], d: &mut Document) -> Result<()> {
         return Err("invalid IL2CPP signature".into());
     }
     let version = word(b, 4)?;
-    if !matches!(version, 27 | 29 | 108) {
+    if !matches!(version, 24 | 27 | 29 | 31 | 108) {
         return Err(format!("unsupported IL2CPP metadata v{version}"));
     }
     // v108 uses variable-width indices. Accept only layouts whose section
@@ -37,10 +37,15 @@ pub(super) fn il2cpp(b: &[u8], d: &mut Document) -> Result<()> {
     };
     let p = 8 + 2 * stride;
     let strings = slice(b, word(b, p)?, word(b, p + 4)?)?;
-    let type_stride = if compact { 72 } else { 88 };
+    let type_stride = match version {
+        108 => 72,
+        24 => 92,
+        _ => 88,
+    };
     let image_stride = if compact { 54 } else { 40 };
     let types = section(19, type_stride)?;
-    let methods = section(5, 32)?;
+    let method_stride = if version == 31 { 36 } else { 32 };
+    let methods = section(5, method_stride)?;
     let images = section(if compact { 21 } else { 20 }, image_stride)?;
     let num_types = types.len() / type_stride;
     if num_types == 0 || images.is_empty() {
@@ -67,7 +72,7 @@ pub(super) fn il2cpp(b: &[u8], d: &mut Document) -> Result<()> {
             json!({"namespace":ns,"index":i}),
         )?;
     }
-    for m in methods.as_chunks::<32>().0 {
+    for m in methods.chunks_exact(method_stride) {
         let class = idx(m, 4, if compact { 2 } else { 4 })?;
         if class >= num_types {
             return Err("invalid method owner".into());
@@ -75,7 +80,7 @@ pub(super) fn il2cpp(b: &[u8], d: &mut Document) -> Result<()> {
         d.add(
             "method",
             cstr(strings, word(m, 0)?)?,
-            json!({"class":class,"params":short(m,30)?}),
+            json!({"class":class,"params":short(m,method_stride-2)?}),
         )?
         .links
         .push(format!("#class:{class}"));

@@ -1,6 +1,6 @@
 [package]
 name = "pulse-inspect"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Read-only Android APK inventory, technology detection and size reports"
@@ -16,6 +16,17 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
+capstone = { version = "0.14", default-features = false, features = ["std","full","arch_arm","arch_arm64","arch_x86","arch_riscv"] }
+iced-x86 = { version="1.22",default-features=false,features=["std","decoder","intel"] }
+yaxpeax-arm = "0.5"
+yaxpeax-arch = "0.3"
+cpp_demangle = "0.6"
+rustc-demangle = "0.1"
+gimli = {version="0.34",default-features=false,features=["read","std"]}
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+texture2ddecoder = "0.1.2"
+fsbex = "0.3"
+oxc_sourcemap = "3"
 goblin = { version = "0.10.7", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 sha2 = "0.11.3"
 memchr = "2"
@@ -26,7 +37,7 @@ serde_json = "1"
 flate2 = "1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 unity-bundle-assets = "0.1.1"
-hermes_rs = { version = "0.1.14", default-features = false, features = ["v96"] }
+hermes_rs = { version = "0.1.14", default-features = false, features = ["v89","v90","v93","v94","v95","v96"] }
 oxc_allocator = "0.75"
 oxc_parser = "0.75"
 oxc_ast = "0.75"
@@ -37,5 +48,5 @@ oxc_codegen = "0.75"
 clap = { version = "4.6", optional = true }
 
 [dev-dependencies]
-zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
 tempfile = "3"

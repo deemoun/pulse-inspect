@@ -11,6 +11,7 @@
 #![warn(missing_docs)]
 
 mod analysis;
+pub mod code;
 pub mod deep;
 mod detect;
 mod explorer;

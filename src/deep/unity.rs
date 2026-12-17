@@ -1,6 +1,6 @@
 use super::*;
 use unity_bundle_assets::{Bundle, Limits, SerializedFile};
-fn limits(b: Budget) -> Limits {
+pub(super) fn limits(b: Budget) -> Limits {
     let mut l = Limits::default();
     l.max_file_size = b.member as u64;
     l.max_decompressed = b.unity as u64;

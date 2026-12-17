@@ -86,7 +86,7 @@ fn snapshot(name: &str, b: &[u8], d: &mut Document) -> Result<()> {
     d.add(
         "dart_snapshot",
         name,
-        json!({"bytes":length,"kind":kind,"hash":hash,"flags":flags,"mode":mode}),
+        json!({"bytes":length,"kind":kind,"hash":hash,"flags":flags,"mode":mode,"architecture":flags.split_whitespace().find(|x|matches!(*x,"arm64"|"arm"|"x64"|"ia32"|"riscv64")),"compressed_pointers":flags.split_whitespace().any(|s|s=="compressed-pointers"),"features":flags.split_whitespace().collect::<Vec<_>>()}),
     )?;
     Ok(())
 }

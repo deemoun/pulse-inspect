@@ -50,28 +50,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .flat_map(|r| &r.links)
         .collect();
     assert!(!links.is_empty() && links.iter().all(|l| scene.resolve(l).is_some()));
-    let apk = std::fs::read(dir.join("rn.apk"))?;
-    let rn = Session::new(&apk, Default::default())?;
-    let p = "assets/index.android.bundle";
-    let code = rn.read(p)?;
-    let doc = rn.open(p)?;
-    let mut count = 0;
-    let mut instructions = 0;
-    for f in doc.items.iter().filter(|r| r.kind == "function") {
-        let listing = pulse_inspect::deep::decode_function(&code, count)?;
-        instructions += listing.items.len();
-        let size = f.fields["bytes"].as_u64().unwrap();
-        assert_eq!(
-            listing
-                .items
-                .last()
-                .map_or(0, |r| r.fields["offset"].as_u64().unwrap()
-                    + r.fields["bytes"].as_u64().unwrap()),
-            size
-        );
-        count += 1;
+    for sample in ["rn.apk", "rn94.apk"] {
+        if sample == "rn94.apk" && !dir.join(sample).exists() {
+            continue;
+        }
+        let apk = std::fs::read(dir.join(sample))?;
+        let rn = Session::new(&apk, Default::default())?;
+        let p = "assets/index.android.bundle";
+        let code = rn.read(p)?;
+        let doc = rn.open(p)?;
+        let mut count = 0;
+        let mut instructions = 0;
+        for f in doc.items.iter().filter(|r| r.kind == "function") {
+            let listing = pulse_inspect::deep::decode_function(&code, count)?;
+            instructions += listing.items.len();
+            let size = f.fields["bytes"].as_u64().unwrap();
+            assert_eq!(
+                listing
+                    .items
+                    .last()
+                    .map_or(0, |r| r.fields["offset"].as_u64().unwrap()
+                        + r.fields["bytes"].as_u64().unwrap()),
+                size
+            );
+            count += 1;
+        }
+        if sample == "rn.apk" {
+            assert_eq!(count, 72150);
+        } else {
+            assert!(count > 0);
+        }
+        println!("{count} functions, {instructions} instructions");
     }
-    assert_eq!(count, 72150);
-    println!("{count} functions, {instructions} instructions");
     Ok(())
 }

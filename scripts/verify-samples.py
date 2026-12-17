@@ -27,11 +27,19 @@ SAMPLES = {
                "net.cozic.joplin", "react_native", 108, {"React Native": "0.81.6", "Hermes bytecode": "96"}),
 }
 
-def verify(archive, item):
+def verify(archive, item, binary, apk):
     path = item["path"]
     meta = item["inspection"]
     data = archive.read(path)
     elf = ELFFile(io.BytesIO(data))
+    view = json.loads(subprocess.check_output([binary, apk, "--elf", path, "--large-native"]))
+    assert view["header"]["bits"] == elf.elfclass, path
+    assert view["header"]["entry"] == elf.header["e_entry"], path
+    assert len(view["segments"]) == elf.num_segments(), path
+    assert len(view["sections"]) == elf.num_sections(), path
+    for r, section in zip(view["sections"], elf.iter_sections()):
+        assert r["offset"] == section["sh_offset"] and r["address"] == section["sh_addr"], path
+        assert r["memory"] == section["sh_size"], path
     assert meta["status"] == "parsed" and meta["abi_matches"] is True, path
     assert meta["bits"] == elf.elfclass and meta["little_endian"] == elf.little_endian, path
     assert meta["machine"] == int.from_bytes(data[18:20], "little"), path
@@ -95,7 +103,7 @@ def main(folder, binary):
             names = sorted(p for p in z.namelist() if p.startswith("lib/") and p.endswith(".so"))
             assert len(names) == count and names == [i["path"] for i in report["native"]]
             for item in report["native"]:
-                verify(z, item)
+                verify(z, item, binary, apk)
         print(package, count, "ELF entries verified", versions, "truncated symbols:",
               sum(n["inspection"]["symbols_truncated"] for n in libs), flush=True)
     diff = json.loads(subprocess.check_output([binary, folder / "old.apk", "--compare",
