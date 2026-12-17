@@ -1,9 +1,11 @@
 //! Bounded, read-only ELF navigation. File offsets and virtual addresses are distinct.
 mod decode;
 mod navigation;
+mod paged;
 pub use decode::{Instruction, Token, TokenKind, decode};
 use goblin::elf::{Elf, header::*, program_header::PT_LOAD, section_header::SHT_NOBITS, sym::*};
 pub use navigation::{Location, Navigation, PageJob};
+pub use paged::{PagedElf, Section, symbol_help};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -182,7 +184,8 @@ impl Native {
     /// Read one selected member from a seekable APK, leaving other payloads compressed.
     pub fn from_apk(path: impl AsRef<Path>, member: &str, max: usize) -> Result<Self> {
         let file = std::fs::File::open(path).map_err(|_| Diagnostic::Io)?;
-        let mut zip = zip::ZipArchive::new(file).map_err(|_| Diagnostic::Invalid)?;
+        let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(128 << 10, file))
+            .map_err(|_| Diagnostic::Invalid)?;
         let mut src = zip.by_name(member).map_err(|_| Diagnostic::Member)?;
         let n = src.size();
         if n > max as u64 || n > 512 << 20 {
@@ -442,44 +445,16 @@ impl Native {
                 _ => None,
             };
             let i = self.symbols.partition_point(|s| s.address <= addr);
-            let mut active = self.symbols[..i]
+            let active = self.symbols[..i]
                 .iter()
                 .rev()
                 .find_map(marker)
                 .unwrap_or(Some(isa));
-            let mut start = 0;
-            let mut out = Vec::new();
             let changes = self.symbols[i..]
                 .iter()
                 .take_while(|s| s.address - addr < bytes.len() as u64)
                 .filter_map(|s| Some(((s.address - addr) as usize, marker(s)?)));
-            for (end, next) in changes.chain([(bytes.len(), None)]) {
-                if end > start {
-                    let raw = &bytes[start..end];
-                    let pos = start as u64;
-                    if let Some(state) = active {
-                        out.extend(decode::checked(
-                            raw,
-                            state,
-                            addr + pos,
-                            offset + pos,
-                            count - out.len(),
-                            cancel,
-                        )?);
-                    } else {
-                        for (j, b) in raw.chunks(4).take(count - out.len()).enumerate() {
-                            let at = pos + (j * 4) as u64;
-                            out.push(decode::data(b, addr + at, offset + at));
-                        }
-                    }
-                    if out.len() == count {
-                        break;
-                    }
-                }
-                active = next;
-                start = end;
-            }
-            out
+            mixed_arm(bytes, addr, offset, count, cancel, active, changes)?
         } else {
             decode::checked(bytes, isa, addr, offset, count, cancel)?
         };
@@ -627,4 +602,44 @@ impl Native {
             build_id,
         }
     }
+}
+
+fn mixed_arm(
+    bytes: &[u8],
+    addr: u64,
+    offset: u64,
+    count: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut active: Option<Isa>,
+    changes: impl Iterator<Item = (usize, Option<Isa>)>,
+) -> Result<Vec<Instruction>> {
+    let mut start = 0;
+    let mut out = Vec::new();
+    for (end, next) in changes.chain([(bytes.len(), None)]) {
+        if end > start {
+            let raw = &bytes[start..end];
+            let pos = start as u64;
+            if let Some(state) = active {
+                out.extend(decode::checked(
+                    raw,
+                    state,
+                    addr + pos,
+                    offset + pos,
+                    count - out.len(),
+                    cancel,
+                )?);
+            } else {
+                for (j, b) in raw.chunks(4).take(count - out.len()).enumerate() {
+                    let at = pos + (j * 4) as u64;
+                    out.push(decode::data(b, addr + at, offset + at));
+                }
+            }
+            if out.len() == count {
+                break;
+            }
+        }
+        active = next;
+        start = end;
+    }
+    Ok(out)
 }

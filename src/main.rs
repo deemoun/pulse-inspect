@@ -162,7 +162,7 @@ fn print_native(
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Command::new("pulse-inspect")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Inspect one local APK without executing or extracting it")
+        .about("Inspect one local APK offline without running its code")
         .arg(
             Arg::new("apk")
                 .value_name("APK")
@@ -249,8 +249,70 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .action(ArgAction::SetTrue)
                 .help("Show progress on stderr"),
         )
+        .arg(
+            Arg::new("tree")
+                .long("tree")
+                .action(ArgAction::SetTrue)
+                .help("Technology groups and Flutter asset tree"),
+        )
+        .arg(
+            Arg::new("catalog")
+                .long("catalog")
+                .help("Search indexed text, classes and ELF symbols"),
+        )
+        .arg(
+            Arg::new("dot")
+                .long("dot")
+                .help("Print native dependencies for one ABI as DOT"),
+        )
+        .arg(
+            Arg::new("abi-diff")
+                .long("abi-diff")
+                .num_args(3)
+                .value_names(["LIB", "LEFT", "RIGHT"]),
+        )
+        .arg(
+            Arg::new("paged")
+                .long("paged")
+                .requires("elf")
+                .action(ArgAction::SetTrue)
+                .help("Use a temporary file for ELF sections and pages"),
+        )
+        .arg(
+            Arg::new("readable")
+                .long("readable")
+                .requires("function")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("scene")
+                .long("scene")
+                .requires("open")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("resource")
+                .long("resource")
+                .requires("open")
+                .action(ArgAction::SetTrue)
+                .help("Preview a resource as typed JSON"),
+        )
+        .arg(
+            Arg::new("mesh")
+                .long("mesh")
+                .requires("open")
+                .value_parser(value_parser!(i64)),
+        )
+        .arg(
+            Arg::new("material")
+                .long("material")
+                .requires("open")
+                .value_parser(value_parser!(i64)),
+        )
+        .arg(Arg::new("diff-file").long("diff-file").requires("open"))
         .group(clap::ArgGroup::new("view").args([
-            "native", "compare", "explore", "graph", "sizes", "top", "open", "search", "elf",
+            "tree", "catalog", "dot", "abi-diff", "native", "compare", "explore", "graph", "sizes",
+            "top", "open", "search", "elf",
         ]))
         .arg(
             Arg::new("large-native")
@@ -385,6 +447,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .help("New PNG, Ogg or WAV file"),
         )
         .group(clap::ArgGroup::new("detail").args([
+            "resource",
+            "scene",
+            "mesh",
+            "material",
+            "diff-file",
             "position",
             "preview",
             "function",
@@ -394,6 +461,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .get_matches();
     if let Some(path) = args.get_one::<String>("elf") {
         use pulse_inspect::code::{Isa, Native, Origin};
+        if args.get_flag("paged") {
+            let mut view = pulse_inspect::code::PagedElf::open(
+                args.get_one::<PathBuf>("apk").unwrap(),
+                path,
+                if args.get_flag("large-native") {
+                    192 << 20
+                } else {
+                    64 << 20
+                },
+                |_, _| true,
+            )?;
+            let count = args.get_one::<usize>("count").copied().unwrap_or(100);
+            let mode = args
+                .get_one::<String>("isa")
+                .map(|v| if v == "thumb" { Isa::Thumb } else { Isa::Arm });
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            if let Some(offset) = args.get_one::<u64>("offset") {
+                serde_json::to_writer(&mut out, &view.page(*offset, mode, count)?)?;
+            } else if let Some(query) = args.get_one::<String>("symbol-query") {
+                serde_json::to_writer(&mut out, &view.functions(query, 0, count)?)?;
+            } else if args.contains_id("va") || args.contains_id("hex") {
+                return Err("paged mode accepts file offsets or symbol queries".into());
+            } else {
+                serde_json::to_writer(&mut out, &view.sections)?;
+            }
+            writeln!(out)?;
+            out.flush()?;
+            return Ok(());
+        }
         let lib = Native::from_apk(
             args.get_one::<PathBuf>("apk").unwrap(),
             path,
@@ -430,7 +526,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         out.flush()?;
         return Ok(());
     }
-    if args.contains_id("open") || args.contains_id("search") {
+    if args.contains_id("dot") || args.contains_id("abi-diff") {
+        let mut inspector = pulse_inspect::Inspector::default();
+        if args.get_flag("large-native") {
+            inspector.max_library_bytes = 192 << 20;
+            inspector.max_symbols_bytes = 128 << 20;
+            inspector.max_native_bytes = 768 << 20;
+        }
+        let report = inspector.inspect(args.get_one::<PathBuf>("apk").unwrap())?;
+        if let Some(abi) = args.get_one::<String>("dot") {
+            write!(io::stdout().lock(), "{}", report.native_dot(abi))?;
+        } else {
+            let a = args
+                .get_many::<String>("abi-diff")
+                .unwrap()
+                .collect::<Vec<_>>();
+            serde_json::to_writer(
+                io::stdout().lock(),
+                &report
+                    .compare_abi(a[0], a[1], a[2])
+                    .ok_or("missing ABI or library")?,
+            )?;
+        }
+        return Ok(());
+    }
+    if args.contains_id("open")
+        || args.contains_id("search")
+        || args.get_flag("tree")
+        || args.contains_id("catalog")
+    {
         use std::io::Read;
         let file = std::fs::File::open(args.get_one::<PathBuf>("apk").unwrap())?;
         let metadata = file.metadata()?;
@@ -441,7 +565,67 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         file.take((512 << 20) + 1).read_to_end(&mut b)?;
         let session = pulse_inspect::deep::Session::new(&b, Default::default())?;
         let mut out = io::BufWriter::new(io::stdout().lock());
+        if args.get_flag("tree") {
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({"groups":session.tree(),"flutter":session.flutter_tree()}),
+            )?;
+            out.flush()?;
+            return Ok(());
+        }
+        if let Some(q) = args.get_one::<String>("catalog") {
+            let paths = session
+                .entries()
+                .iter()
+                .filter(|e| {
+                    e.unpacked <= 64 << 20
+                        && (e.path.ends_with(".so")
+                            || e.path.ends_with(".dll")
+                            || e.path.ends_with(".dat")
+                            || e.path.ends_with(".bundle")
+                            || e.path.ends_with(".map")
+                            || e.path.ends_with(".json")
+                            || e.path.ends_with(".arb")
+                            || e.path.ends_with(".xml")
+                            || e.path.ends_with(".txt")
+                            || e.path.ends_with(".js"))
+                })
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>();
+            let cat = session.index(&paths, 2, 32 << 20, &Default::default(), |s, _| {
+                if args.get_flag("progress") {
+                    eprintln!("{}/{}", s.completed, s.total)
+                }
+            })?;
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({"matches":cat.search(q,500),"warnings":cat.warnings}),
+            )?;
+            out.flush()?;
+            return Ok(());
+        }
         if let Some(p) = args.get_one::<String>("open") {
+            if let Some(id) = args.get_one::<i64>("mesh") {
+                serde_json::to_writer(&mut out, &session.geometry(p, *id)?)?;
+            } else if let Some(id) = args.get_one::<i64>("material") {
+                serde_json::to_writer(&mut out, &session.material(p, *id)?)?;
+            } else if let Some(b) = args.get_one::<String>("diff-file") {
+                serde_json::to_writer(&mut out, &session.changes(p, b)?)?;
+            } else if args.get_flag("scene") {
+                serde_json::to_writer(&mut out, &session.scene(p)?)?;
+            } else if args.get_flag("resource") {
+                serde_json::to_writer(&mut out, &session.preview(p)?)?;
+            }
+            if ["mesh", "material", "diff-file"]
+                .iter()
+                .any(|a| args.contains_id(a))
+                || args.get_flag("scene")
+                || args.get_flag("resource")
+            {
+                out.flush()?;
+                return Ok(());
+            }
+
             if let Some(pos) = args.get_one::<String>("position") {
                 let (line, col) = pos.split_once(':').ok_or("expected LINE:COLUMN")?;
                 serde_json::to_writer(
@@ -471,7 +655,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             if let Some(i) = args.get_one::<usize>("function") {
-                session.disassemble(p, *i)?.export(&mut out)?;
+                if args.get_flag("readable") {
+                    session.readable(p, *i)?
+                } else {
+                    session.disassemble(p, *i)?
+                }
+                .export(&mut out)?;
             } else {
                 session.open(p)?.export(&mut out)?;
             }

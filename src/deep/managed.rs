@@ -166,11 +166,21 @@ pub(super) fn mono(b: &[u8], d: &mut Document) -> Result<()> {
     p += counts[0] * (2 + s + 3 * heap(2)) + counts[1] * (2 * s + width(&[0, 26, 35, 1], 2));
     let stride = 4 + 2 * s + width(&[2, 1, 27], 2) + width(&[4], 0) + width(&[6], 0);
     let mut starts = vec![];
+    let mut fields = vec![];
     for i in 1..=counts[2] {
         let first = idx(t, p + stride - width(&[6], 0), width(&[6], 0))?;
         if first == 0 || first > counts[6] + 1 || starts.last().is_some_and(|v| *v > first) {
             return Err("invalid MethodList".into());
         }
+        let field = idx(
+            t,
+            p + stride - width(&[6], 0) - width(&[4], 0),
+            width(&[4], 0),
+        )?;
+        if field == 0 || field > counts[4] + 1 || fields.last().is_some_and(|v| *v > field) {
+            return Err("invalid FieldList".into());
+        }
+        fields.push(field);
         starts.push(first);
         d.add(
             "class",
@@ -179,7 +189,15 @@ pub(super) fn mono(b: &[u8], d: &mut Document) -> Result<()> {
         )?;
         p += stride;
     }
-    p += counts[3] * width(&[4], 0) + counts[4] * (2 + s + blob) + counts[5] * width(&[6], 0);
+    p += counts[3] * width(&[4], 0);
+    for i in 1..=counts[4] {
+        let owner = fields.partition_point(|v| *v <= i);
+        d.add("field", name(p + 2)?, json!({"class":owner,"index":i}))?
+            .links
+            .push(format!("#class:{owner}"));
+        p += 2 + s + blob;
+    }
+    p += counts[5] * width(&[6], 0);
     for i in 1..=counts[6] {
         let owner = starts.partition_point(|v| *v <= i);
         d.add("method", name(p + 8)?, json!({"index":i,"class":owner}))?
@@ -188,4 +206,49 @@ pub(super) fn mono(b: &[u8], d: &mut Document) -> Result<()> {
         p += 8 + s + blob + width(&[8], 0);
     }
     Ok(())
+}
+
+impl Session<'_> {
+    /// Read one IL2CPP type's field names. Field lists stay out of the large method inventory.
+    pub fn il2cpp_fields(&self, path: &str, class: usize) -> Result<Vec<String>> {
+        let data = self.payload(path)?;
+        let b = &data[..];
+        if word(b, 0)? != 0xfab11baf {
+            return Err("invalid metadata signature".into());
+        }
+        let (stride, record, first, count) = match word(b, 4)? {
+            108 => (12, 72, 26, 52),
+            27 | 29 | 31 => (8, 88, 32, 68),
+            24 => (8, 92, 36, 72),
+            _ => return Err("unsupported field layout".into()),
+        };
+        let section = |i: usize, size: usize| -> Result<&[u8]> {
+            let pos = 8 + i * stride;
+            let data = table(b, pos, size)?;
+            if stride == 12 && word(b, pos + 8)? != data.len() / size {
+                return Err("record width mismatch".into());
+            }
+            Ok(data)
+        };
+        let types = section(19, record)?;
+        let t = slice(
+            types,
+            class.checked_mul(record).ok_or("class index")?,
+            record,
+        )?;
+        let n = short(t, count)?;
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let fields = section(11, 12)?;
+        let p = 8 + 2 * stride;
+        let strings = slice(b, word(b, p)?, word(b, p + 4)?)?;
+        let start = word(t, first)?;
+        if start + n > fields.len() / 12 {
+            return Err("invalid field range".into());
+        }
+        (start..start + n)
+            .map(|i| Ok(cstr(strings, word(fields, i * 12)?)?.into()))
+            .collect()
+    }
 }

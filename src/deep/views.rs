@@ -86,7 +86,7 @@ impl Session<'_> {
     ) -> Result<Option<SourcePosition>> {
         lookup(&self.payload(path)?, line, col)
     }
-    fn serialized_file(&self, path: &str) -> Result<SerializedFile> {
+    pub(super) fn serialized_file(&self, path: &str) -> Result<SerializedFile> {
         SerializedFile::parse_with(self.read(path)?, unity::limits(self.budget))
             .map_err(|e| e.to_string())
     }

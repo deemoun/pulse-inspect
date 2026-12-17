@@ -805,3 +805,137 @@ fn hbc_reads_small_function_and_rejects_truncation() {
         assert!(s.open("bad.bundle").is_err());
     }
 }
+#[test]
+fn catalog_navigation_cache_and_archive_limits() {
+    use pulse_inspect::deep::*;
+    let jar = archive(&[("res/readme.txt", b"hello Pulse"), ("same", b"ab")]);
+    let outer = archive(&[("nested.jar", &jar)]);
+    let bad = archive(&[("../escape", b"no")]);
+    let data = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("assets/a.zip", &outer),
+        ("bad.jar", &bad),
+        ("a.txt", b"abc"),
+        ("b.txt", b"accd"),
+    ]);
+    let s = Session::new(&data, Default::default()).unwrap();
+    let mount = "assets/a.zip!/nested.jar!/";
+    let path = format!("{mount}res/readme.txt");
+    assert_eq!(
+        s.children(&format!("{mount}res/")).unwrap(),
+        [path.as_str()]
+    );
+    assert!(s.open("bad.jar").is_err());
+    assert!(s.read("bad.jar!/../escape").is_err());
+    assert_eq!(s.changes("a.txt", "b.txt").unwrap(), vec![1..2, 3..4]);
+    let doc = s.open("assets/a.zip!/nested.jar").unwrap();
+    let target = s.follow(&doc, &path).unwrap();
+    let ctrl = Control::default();
+    let mut events = vec![];
+    let mut cache = s
+        .index(&[&path, "a.txt", "b.txt"], 2, 1 << 20, &ctrl, |step, _| {
+            events.push(step.completed)
+        })
+        .unwrap();
+    assert_eq!(events, [1, 2, 3]);
+    assert_eq!(cache.search("pULse", 1)[0].target.path, path);
+    cache.workspace.tabs.push(target.clone());
+    cache.workspace.bookmarks.insert(target.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("index");
+    cache.save(&file, &data).unwrap();
+    assert!(Catalog::restore(&file, b"another", 1 << 20).is_err());
+    assert!(Catalog::restore(&file, &data, 5).is_err());
+    let loaded = Catalog::restore(&file, &data, 1 << 20).unwrap();
+    assert!(loaded.workspace.bookmarks.contains(&target));
+    assert_eq!(loaded.workspace.tabs[0], target);
+    let dest = dir.path().join("selected");
+    let exported = s
+        .export_selected(&[&path, "a.txt"], &dest, &ctrl, |_| {})
+        .unwrap();
+    assert_eq!(std::fs::read(&exported[0]).unwrap(), b"hello Pulse");
+    assert!(s.export_selected(&[&path], &dest, &ctrl, |_| {}).is_err());
+    assert!(
+        !s.index(&["a.txt"], 1, 1, &ctrl, |_, _| {})
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
+    assert!(
+        s.index(&["a.txt", "b.txt"], 1, 2048, &ctrl, |_, _| ctrl.cancel())
+            .is_err()
+    );
+    assert!(
+        s.export_selected(&[], &dir.path().join("cancelled"), &ctrl, |_| {})
+            .is_err()
+    );
+}
+#[test]
+fn flutter_translations_and_module_bytes() {
+    use pulse_inspect::deep::*;
+    let path = "assets/flutter_assets/l10n/app_ru.arb";
+    let data = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        (path, br#"{"@title":{},"title":"Test"}"#),
+        ("assets/flutter_assets/packages/p/icon.png", b"x"),
+        ("app.js", b"__d(function(){},7,[]);"),
+        (
+            "app.js.map",
+            br#"{"version":3,"sources":["index.ts"],"names":[],"mappings":"AAAA"}"#,
+        ),
+    ]);
+    let s = Session::new(&data, Default::default()).unwrap();
+    assert!(s.flutter_tree().packages.contains_key("p"));
+    assert_eq!(s.flutter_tree().locales["ru"], [path]);
+    assert_eq!(s.translations(path).unwrap().len(), 1);
+    let (code, source) = s.module("app.js", "7", Some("app.js.map")).unwrap();
+    assert!(code.starts_with("__d("));
+    assert_eq!(source.unwrap().source, "index.ts");
+    assert!(s.module("app.js", "99", None).is_err());
+}
+#[test]
+fn previews_audio_xml_svg_and_binary() {
+    use pulse_inspect::deep::*;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(40u32.to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend([1, 0, 1, 0]);
+    wav.extend(8000u32.to_le_bytes());
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend(4u32.to_le_bytes());
+    wav.extend([0, 0, 1, 0]);
+    let b=archive(&[("AndroidManifest.xml",&manifest()),("clip.wav",&wav),("vector.svg",br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle r="4"/></svg>"#),("doc.xml",b"<x/>"),("bad.xml",b"<"),("bad.ttf",b"")]);
+    let s = Session::new(&b, Default::default()).unwrap();
+    assert!(matches!(s.preview("doc.xml"), Ok(Preview::Text(_))));
+    assert!(s.preview("bad.xml").is_err());
+    assert!(s.preview("bad.ttf").is_err());
+    assert!(matches!(
+        s.preview("AndroidManifest.xml"),
+        Ok(Preview::Text(t)) if t.contains("dev.pulse.demo")
+    ));
+    assert!(matches!(s.preview("vector.svg"), Ok(Preview::Png(_))));
+    assert!(
+        matches!(s.preview("clip.wav"),Ok(Preview::Audio{rate:8000,channels:1,samples}) if samples.len()==2)
+    );
+}
+#[test]
+fn paged_rejects_large_and_cancelled_members() {
+    use pulse_inspect::code::*;
+    let f = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(f.path(), archive(&[("a.so", b"12345")])).unwrap();
+    assert!(matches!(
+        PagedElf::open(f.path(), "a.so", 4, |_, _| true),
+        Err(Diagnostic::Limit)
+    ));
+    assert!(matches!(
+        PagedElf::open(f.path(), "a.so", 8, |_, _| false),
+        Err(Diagnostic::Cancelled)
+    ));
+    assert!(matches!(
+        PagedElf::open(f.path(), "a.so", 8, |_, _| true),
+        Err(Diagnostic::Invalid)
+    ));
+}

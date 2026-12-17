@@ -163,3 +163,66 @@ impl Report {
         }
     }
 }
+
+/// Comparison of two packaged variants of the same library.
+#[derive(Debug, Serialize)]
+pub struct AbiDelta<'a> {
+    /// Right minus left, uncompressed.
+    pub byte_delta: i64,
+    /// Unique to the left ABI.
+    pub left_only: Vec<&'a str>,
+    /// Unique to the right ABI.
+    pub right_only: Vec<&'a str>,
+    /// True if a symbol budget truncated either side.
+    pub partial: bool,
+}
+impl Report {
+    /// Compare dynamic exports across two ABI directories. Requires parsed libraries.
+    pub fn compare_abi(&self, name: &str, left: &str, right: &str) -> Option<AbiDelta<'_>> {
+        let find = |abi: &str| self.native.iter().find(|n| n.abi == abi && n.name == name);
+        let (a, b) = (find(left)?, find(right)?);
+        let (x, y) = (a.elf()?, b.elf()?);
+        Some(AbiDelta {
+            byte_delta: b.unpacked as i64 - a.unpacked as i64,
+            left_only: x
+                .exports
+                .difference(&y.exports)
+                .map(String::as_str)
+                .collect(),
+            right_only: y
+                .exports
+                .difference(&x.exports)
+                .map(String::as_str)
+                .collect(),
+            partial: x.symbols_truncated || y.symbols_truncated,
+        })
+    }
+    /// Graphviz DOT for one ABI. Unresolved dependencies appear as dashed boxes.
+    pub fn native_dot(&self, abi: &str) -> String {
+        use std::fmt::Write;
+        let mut out = String::from("digraph libraries {\n");
+        for (i, lib) in self.native.iter().enumerate().filter(|(_, v)| v.abi == abi) {
+            writeln!(out, "  n{i} [label={}];", serde_json::json!(lib.name)).unwrap();
+        }
+        for (i, edge) in self
+            .graph
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| self.native.get(e.from).is_some_and(|n| n.abi == abi))
+        {
+            if let Some(to) = edge.to {
+                writeln!(out, "  n{} -> n{to};", edge.from).unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "  x{i} [label={},shape=box,style=dashed];\n  n{} -> x{i};",
+                    serde_json::json!(edge.needed),
+                    edge.from
+                )
+                .unwrap();
+            }
+        }
+        out.push_str("}\n");
+        out
+    }
+}

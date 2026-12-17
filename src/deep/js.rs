@@ -268,3 +268,65 @@ fn sources(v: &Value, offset: &Value, d: &mut Document) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn readable(b: &[u8], path: &str, index: usize) -> Result<Document> {
+    let h = Header::parse(b)?;
+    let (start, n, _, _) = h.function(b, index)?;
+    let code = slice(b, start, n)?;
+    let mut d = disassemble(b, path, index)?;
+    let mut remaining = 8usize << 20;
+    for item in &mut d.items {
+        let pc = item.fields["offset"].as_u64().ok_or("offset")? as usize;
+        let size = item.fields["bytes"].as_u64().ok_or("width")? as usize;
+        let raw = slice(code, pc, size)?;
+        let id = |p| -> Result<usize> {
+            match raw.get(p..).ok_or("index")? {
+                [a] => Ok(*a as usize),
+                [_, _] => short(raw, p),
+                [_, _, _, _] => word(raw, p),
+                _ => Err("index width".into()),
+            }
+        };
+        let string = |p| -> Result<String> {
+            let i = id(p)?;
+            let s = h.string(b, i)?;
+            if s.len() > 4096 {
+                return Ok(format!("string[{i}]"));
+            }
+            Ok(json!(s).to_string())
+        };
+        let dst = raw.get(1).copied().unwrap_or_default();
+        let text = match item.name.as_str() {
+            "Ret" => format!("return r{dst}"),
+            "Mov" if size == 3 => format!("r{dst} = r{}", raw[2]),
+            "LoadParam" | "LoadParamLong" => format!("r{dst} = argumentsWithThis[{}]", id(2)?),
+            "LoadConstUInt8" => format!("r{dst} = {}", id(2)?),
+            "LoadConstInt" => format!("r{dst} = {}", word(raw, 2)? as i32),
+            "LoadConstString" | "LoadConstStringLongIndex" => format!("r{dst} = {}", string(2)?),
+            "LoadConstTrue" | "LoadConstFalse" | "LoadConstUndefined" | "LoadConstNull" => {
+                format!("r{dst} = {}", item.name[9..].to_ascii_lowercase())
+            }
+            "LoadConstZero" => format!("r{dst} = 0"),
+            "GetById" | "GetByIdShort" | "GetByIdLong" if size >= 5 => {
+                format!("r{dst} = r{}[{}]", raw[2], string(4)?)
+            }
+            "PutById" | "PutByIdLong" if size >= 5 => {
+                format!("r{dst}[{}] = r{}", string(4)?, raw[2])
+            }
+            "Add" | "Sub" | "Mul" | "Div" if size == 4 => {
+                let op = match item.name.as_str() {
+                    "Add" => "+",
+                    "Sub" => "-",
+                    "Mul" => "*",
+                    _ => "/",
+                };
+                format!("r{dst} = r{} {op} r{}", raw[2], raw[3])
+            }
+            _ => continue,
+        };
+        remaining = remaining
+            .checked_sub(text.len() + 64)
+            .ok_or("readable view limit")?;
+        item.fields["readable"] = json!(text);
+    }
+    Ok(d)
+}

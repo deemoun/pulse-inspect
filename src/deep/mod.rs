@@ -1,10 +1,19 @@
 //! On-demand framework documents. All paths refer to archive members, never host files.
+mod geometry;
+pub use geometry::{Geometry, Material, SceneNode};
+mod catalog;
+pub use catalog::{Catalog, Control, Event, Operations, Record, Step, Target, Workspace};
+mod archive;
 mod flutter;
+mod framework;
 mod js;
 mod managed;
+mod media;
 mod unity;
 mod views;
 use crate::{Inspector, Inventory};
+pub use framework::FlutterTree;
+pub use media::Preview;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -146,7 +155,7 @@ impl<'a> Session<'a> {
                 paths.insert(format!("{prefix}{}", &tail[..end]));
             }
         };
-        if let Some((base, _)) = prefix.split_once("!/") {
+        if let Some((base, _)) = prefix.rsplit_once("!/") {
             let doc = self.open(base)?;
             for link in doc.items.iter().flat_map(|r| &r.links) {
                 include(link);
@@ -184,6 +193,9 @@ impl<'a> Session<'a> {
         )
         .ok_or("entry missing, exceeds budget or failed CRC")?;
         if let Some(child) = inner {
+            if data.starts_with(b"PK") {
+                return archive::read(&data, child, self.budget.member).map(Cow::Owned);
+            }
             let bundle = unity::bundle(&data, self.budget)?;
             let entry = bundle.entry(child).ok_or("missing UnityFS child")?;
             if entry.size() > self.budget.member {
@@ -237,8 +249,16 @@ impl<'a> Session<'a> {
             ..Default::default()
         };
         let name = path.rsplit('/').next().unwrap_or("");
-        if b.starts_with(b"UnityFS\0") {
+        if b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06") {
+            archive::index(&b, &mut d)?;
+        } else if b.starts_with(b"UnityFS\0") {
             unity::index(&b, &mut d, self.budget)?;
+        } else if name.ends_with(".xml") && b.starts_with(&[3, 0, 8, 0]) {
+            d.add(
+                "text",
+                name,
+                Value::String(media::binary_xml(&b, &self.inv.limits)?),
+            )?;
         } else if name.ends_with(".dll") {
             managed::mono(&b, &mut d)?;
         } else if name == "global-metadata.dat" {
@@ -254,7 +274,6 @@ impl<'a> Session<'a> {
         } else if name.ends_with(".assets")
             || name == "globalgamemanagers"
             || is_level(name)
-            || path.contains("!/") && !name.ends_with(".resS") && !name.ends_with(".resource")
             || unity::serialized(&b)
         {
             unity::objects(b.into_owned(), &mut d, self.budget)?;

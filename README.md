@@ -2,7 +2,7 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.5.0 is available from source under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
+Version 0.6.0 is in local development under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
 
 ## Try the CLI
 
@@ -16,7 +16,45 @@ cargo run --release --locked -- app.apk --json > report.json
 
 The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. The default JSON report contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
 
-## Native Explorer in 0.5.0
+## Explorer in 0.6.0
+
+Use one `deep::Session` per APK. These views return data for a desktop client and work without a windowing toolkit.
+
+```sh
+pulse-inspect app.apk --tree
+pulse-inspect app.apk --catalog Material --progress
+pulse-inspect app.apk --open AndroidManifest.xml --resource
+pulse-inspect app.apk --open 'assets/resources.zip!/theme.json'
+pulse-inspect app.apk --open assets/a.txt --diff-file assets/b.txt
+pulse-inspect app.apk --open assets/index.android.bundle --function 1 --readable
+pulse-inspect app.apk --open assets/bin/Data/level0 --scene
+pulse-inspect app.apk --open 'assets/bin/Data/unity default resources' --mesh 10200
+pulse-inspect app.apk --open 'assets/bin/Data/unity default resources' --material 10100
+pulse-inspect app.apk --dot arm64-v8a
+pulse-inspect app.apk --abi-diff libc++_shared.so arm64-v8a x86
+pulse-inspect app.apk --elf lib/arm64-v8a/libapp.so --paged
+```
+
+Paths and object IDs vary between packages. Check the inventory first. The following features cover the 38 development goals.
+
+| Area | Rust entry points and scope |
+|---|---|
+| 1–3. Files, technologies and search | `children`, `tree` and `index` group virtual paths and index selected resource text, managed records and native symbols. CLI catalog selects common extensions, up to 64 MiB per member and 32 MiB of index records. Check warnings. DEX instruction search belongs to a separate DEX reader. |
+| 4–6. Links and previews | `follow` handles local anchors and archive paths. `preview` returns XML including Android binary XML, JSON, text, hex, image thumbnails, SVG rasterizations, font samples or up to three seconds of PCM from supported WAV, FLAC, MP3 and Ogg Vorbis streams. SVG external images are disabled. |
+| 7–10. Nested files and state | ZIP/JAR/AAR members use `!/` up to three levels. `export_selected` uses unique flat names in a new directory. `changes` returns byte ranges. `Workspace` stores tabs, cursors, selection and bookmarks. |
+| 11–14. Flutter | `flutter_tree` groups discoverable package assets, extensions and localization files. `translations` reads flat ARB/JSON strings. `unit_bytes` opens a Kernel library by its row in the document. Compiled translations and original Dart source are not reconstructed. |
+| 15–18. Unity | `scene` returns parent and component references. `material` exposes shader and texture slots for use with `texture`. `geometry` reads a single inline uncompressed, unskinned triangle submesh with one vertex stream and float32 positions. `namespaces` groups classes, methods and Mono fields. `il2cpp_fields` loads individual class fields on demand. |
+| 19–20. JavaScript | `readable` adds register-level pseudocode for common Hermes operations and preserves the original rows. `module` opens Metro text or RAM modules by ID, with optional UTF-16 source-map lookup for text bundles. |
+| 21–24. Native navigation | `Native::row_at` synchronizes hex offsets with decoded instructions. `groups` groups functions by demangled scope. `source_line` resolves DWARF line numbers when present. `Report::native_dot` emits a Graphviz dependency graph. |
+| 25–28. Native details | `compare_abi` compares exported symbols and byte counts. Section and function sizes are available through `sections` and `symbols`. `symbol_help` and `Instruction::help` supply short offline hints. |
+| 29–32. Loading and indexing | `PagedElf` streams one ELF into temporary storage, reads code windows on demand and demangles visible function search results only. `Catalog::save` and `restore` bind local results to the APK digest and crate version. Store caches privately as they contain application text. Index callbacks deliver batches in path order. |
+| 33–38. Integration | `Operations`, `Control` and `Event` share progress and cancellation across inspection, native loading, documents, indexing and export. Use typed `Target`, `Preview` and scene records for UI state. `Budget` and the index byte allowance bound components, not total RSS. Indexing uses up to four scoped workers. [Benchmarks and validation](EXPLORER-VALIDATION.md) compare the versions. |
+
+Call synchronous methods from a worker. Cancellation is cooperative between stages, chunks, files and indexed rows. One parser call can run to completion. Cancelling an export leaves completed files on disk. Use `--paged` for a smaller working set and `--offset` for code windows. A compressed ELF must still be decompressed completely. Full metadata and DWARF use the in-memory reader.
+
+See [the integration example](examples/studio.rs) for progress, cancellation, search, cache and navigation.
+
+## Native Explorer
 
 Open one library directly from an APK. The first command lists the ELF sections and segments, dependencies, framework role and symbol counts. For code, use the decimal offset of an executable section or a known function address. Use the returned `next` offset for subsequent pages.
 
@@ -204,7 +242,7 @@ Use `--large-native` for engine-heavy APKs. It raises the per-ELF and aggregate 
 
 Optional version probes read up to 128 bytes per META-INF marker, 16 MiB per Unity file and 48 MiB for the Android bundle. JS probes cover up to 32 bundles and 64 MiB combined. PulseInspect examines at most 16 DEX files with a 32 MiB individual and 96 MiB combined budget. Large or unreadable optional sources may yield no version. ZIP sizes are declared values. CRC checks cover decoded data only. These budgets limit input sizes, not peak process memory.
 
-The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.5.0.
+The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.6.0.
 
 ## Development
 

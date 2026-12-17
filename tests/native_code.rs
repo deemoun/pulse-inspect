@@ -160,3 +160,13 @@ fn seeded_fuzz_truncation_and_random_windows() {
         let _ = Native::parse(data);
     }
 }
+#[test]
+fn byte_selection_and_help() {
+    let lib = Native::parse(elf()).unwrap();
+    let p = lib.page(120, None, 2).unwrap();
+    assert_eq!(lib.row_at(&p, 127).unwrap().offset, 124);
+    assert!(lib.row_at(&p, 128).is_none());
+    assert_eq!(p.rows[0].help(), "No operation");
+    assert!(symbol_help("free@LIBC").is_some());
+    assert!(lib.source_line(4216).unwrap().is_none());
+}
