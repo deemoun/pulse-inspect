@@ -360,10 +360,12 @@ dependencies = [
 
 [[package]]
 name = "pulse-inspect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apkscope",
  "clap",
+ "goblin",
+ "memchr",
  "serde",
  "serde_json",
  "tempfile",

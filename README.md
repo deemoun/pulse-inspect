@@ -2,7 +2,7 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.1.0 is local development work. The package has `publish = false`. No distribution license has been selected.
+Version 0.2.0 is local development work. The package has `publish = false`. No distribution license has been selected.
 
 ## Try the CLI
 
@@ -14,7 +14,19 @@ cargo run --release --locked -- app.apk --top 5
 cargo run --release --locked -- app.apk --json > report.json
 ```
 
-The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. JSON always contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
+The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. The default JSON report contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
+
+## Native Library Explorer
+
+```sh
+pulse-inspect app.apk --native
+pulse-inspect app.apk --native --abi arm64-v8a --library libreactnative.so
+pulse-inspect app.apk --native --needs libjsi.so --abi arm64-v8a --json
+```
+
+The first command lists all packaged shared libraries. The second selects a file name in a specific ABI directory. The third returns a JSON array of direct dependents. Filters are exact, case-sensitive and combined. Use the executable path above if the CLI is outside your PATH.
+
+Each result includes a path, ABI directory and sizes. A parsed library has an ELF architecture, bitness, byte order, ABI comparison, optional SONAME and GNU build ID, direct dependencies and minimum load-segment alignment. This alignment alone cannot establish Android page-size compatibility. Missing system libraries in the APK are normal. An invalid or skipped entry keeps its path and reason. Use [the native example](examples/native.rs) for Rust filtering.
 
 ## Use the library
 
@@ -45,12 +57,16 @@ Use `inspect_bytes(&bytes)` for data already in memory. The returned report owns
 
 ## Reading a report
 
-- `schema_version` is 1. Consumers should allow additional fields and new technology IDs.
+- `schema_version` is 2. Consumers should allow additional fields and new technology IDs.
 - `manifest` contains the application ID, split name, literal version name, combined version code and SDK levels. Missing values are null. Version names stored as resource references are not resolved.
 - `apk_bytes` includes headers, padding and any signing block. `total` and `breakdown` count non-directory payloads. Use the same denominator when comparing packed or unpacked sizes. ABI subtotals overlap the native category.
-- `entries` lists paths in lexical order. `largest(n)` ranks by packed bytes and then by path. DEX and ABI classifications describe filenames. No ELF, DEX or signature validation is implied.
+- `entries` lists paths in lexical order. `largest(n)` ranks by packed bytes and then by path. The inventory describes filenames. Check `native` for ELF metadata and ABI mismatches. APK signatures are not verified.
 - `detections` lists each technology once. A **possible** match has one marker family. A **likely** match has at least two. Each family contributes one example path, even if the same library ships for several ABIs. These are heuristics. A bundled SDK may be unused, renamed or distributed across split APKs. No matches means no recognized markers.
-- `versions` maps Compose runtime and UI marker paths to their individual version strings when readable. These are component versions.
+- `native` exposes all library inspections. Use `report.libraries(abi)` and `report.dependents(abi, soname)` to filter them.
+- `components` lists component, version and source path. Multiple versions can come from the same file. The `versions` map retains individual META-INF version labels for callers of 0.1.
+- Flutter SDK candidates come from matching a known engine revision against a bundled table of 62 stable Flutter tags (3.32.0 through 3.50.3). Shared revisions return multiple candidates. Dart SDK banners are reported independently. Missing or custom revisions can leave the Flutter version unknown.
+- Unity labels come from UnityFS or serialized player headers. React Native detection recognizes the literal stable Kotlin ReactNativeVersion map when preserved. Hermes bytecode numbers are format revisions. Obfuscation, alternate layouts and prereleases can leave the framework version unknown.
+- Kotlin Coroutines, AndroidX, Room and Compose markers describe their own components. See [validation and sample releases](VALIDATION.md).
 
 ### Supported hints
 
@@ -66,9 +82,11 @@ For example, `lib/arm64-v8a/libflutter.so` together with `assets/flutter_assets/
 
 ## Scope and limits
 
-The path API reads the file into memory. Default limits are 512 MiB of input, 200,000 ZIP records and 8 MiB for the binary manifest. Only the manifest and two optional version markers (128 bytes each) are decoded. Payload sizes come from the central directory. CRC checks cover the decoded data only. Corrupt optional version labels are omitted.
+The path API reads the file into memory. Default limits are 512 MiB of input, 200,000 ZIP records and 8 MiB for the binary manifest. Native inspection defaults to 64 MiB per member and 256 MiB in total, in lexical order. Use `Inspector { max_native_bytes: 0, ..Default::default() }` to skip ELF parsing. This also skips the Dart and Flutter engine checks.
 
-The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Bundle formats, plain XML projects, decompilation and runtime inspection are outside 0.1.0.
+Optional version probes read up to 128 bytes per META-INF marker, 16 MiB per Unity file and 48 MiB for the Android bundle. With React Native markers present, PulseInspect examines at most 16 DEX files with a 32 MiB individual and 96 MiB combined budget. Large or unreadable optional sources may yield no version. ZIP sizes are declared values. CRC checks cover decoded data only. These budgets limit input sizes, not peak process memory.
+
+The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Bundle formats, plain XML projects, decompilation and runtime inspection are outside 0.2.0.
 
 ## Development
 

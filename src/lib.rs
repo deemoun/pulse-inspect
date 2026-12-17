@@ -12,8 +12,13 @@
 
 mod detect;
 mod manifest;
+mod native;
+mod react;
+mod version;
 pub use detect::{Confidence, Detection, Technology};
 pub use manifest::ManifestInfo;
+pub use native::{ElfInfo, NativeInspection, NativeLibrary};
+pub use version::VersionInfo;
 
 use apkscope::{Apk, Limits};
 use serde::Serialize;
@@ -123,10 +128,29 @@ pub struct Report {
     pub abis: BTreeMap<String, Totals>,
     /// Independent technology hints and the paths behind them.
     pub detections: Vec<Detection>,
-    /// Version labels keyed by their source file. Currently Compose UI and runtime.
+    /// One record per native entry including skipped and malformed libraries.
+    pub native: Vec<NativeLibrary>,
+    /// Component versions with explicit provenance.
+    pub components: Vec<VersionInfo>,
+    /// Single-value META-INF version labels. Use components for other sources.
     pub versions: BTreeMap<String, String>,
 }
 impl Report {
+    /// Native entries for a single ABI, in lexical path order.
+    pub fn libraries<'a>(&'a self, abi: &'a str) -> impl Iterator<Item = &'a NativeLibrary> {
+        self.native.iter().filter(move |n| n.abi == abi)
+    }
+    /// Direct dependents whose DT_NEEDED names the supplied SONAME in this ABI.
+    pub fn dependents<'a>(
+        &'a self,
+        abi: &'a str,
+        soname: &'a str,
+    ) -> impl Iterator<Item = &'a NativeLibrary> {
+        self.libraries(abi).filter(move |n| {
+            n.elf()
+                .is_some_and(|e| e.needed.iter().any(|s| s == soname))
+        })
+    }
     /// Enumerate all members of a category in lexical order.
     pub fn files(&self, category: Category) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(move |e| e.category == category)
@@ -140,7 +164,7 @@ impl Report {
     }
 }
 
-/// Inspection budgets. Only the manifest and two small version markers are read.
+/// Inspection budgets. Native entries are read one at a time. Set the total native budget to zero to skip ELF inspection.
 #[derive(Debug, Clone, Copy)]
 pub struct Inspector {
     /// File or slice limit, default 512 MiB.
@@ -149,6 +173,10 @@ pub struct Inspector {
     pub max_entries: u32,
     /// Uncompressed manifest limit, default 8 MiB.
     pub max_manifest_bytes: u64,
+    /// Maximum individual ELF payload, default 64 MiB.
+    pub max_library_bytes: u64,
+    /// Total native payload budget, default 256 MiB.
+    pub max_native_bytes: u64,
 }
 impl Default for Inspector {
     fn default() -> Self {
@@ -156,6 +184,8 @@ impl Default for Inspector {
             max_bytes: 512 << 20,
             max_entries: 200_000,
             max_manifest_bytes: 8 << 20,
+            max_library_bytes: 64 << 20,
+            max_native_bytes: 256 << 20,
         }
     }
 }
@@ -260,9 +290,47 @@ impl Inspector {
         }
         let manifest = manifest::read(&apk, &limits)?;
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let detections = detect::detect(&entries);
+        let mut detections = detect::detect(&entries);
+        let mut components = version::scan(&apk, limits);
+        if detections
+            .iter()
+            .any(|d| d.technology == Technology::ReactNative)
+            && let Some(rn) = react::scan(&apk, limits, &entries)
+        {
+            components.push(rn);
+        }
+        if let Some(hbc) = components.iter().find(|c| c.component == "Hermes bytecode") {
+            if let Some(hit) = detections
+                .iter_mut()
+                .find(|d| d.technology == Technology::Hermes)
+            {
+                hit.evidence.push(hbc.source.clone());
+                hit.confidence = Confidence::Likely;
+            } else {
+                detections.push(Detection {
+                    technology: Technology::Hermes,
+                    confidence: Confidence::Possible,
+                    evidence: vec![hbc.source.clone()],
+                });
+                detections.sort_by_key(|d| d.technology);
+            }
+        }
+        let native = native::scan(
+            &apk,
+            &entries,
+            limits,
+            self.max_library_bytes,
+            self.max_native_bytes,
+            &mut components,
+        );
+        components.sort_by(|a, b| (&a.component, &a.source).cmp(&(&b.component, &b.source)));
+        let versions = components
+            .iter()
+            .filter(|c| c.source.ends_with(".version"))
+            .map(|c| (c.source.clone(), c.version.clone()))
+            .collect();
         Ok(Report {
-            schema_version: 1,
+            schema_version: 2,
             apk_bytes,
             manifest,
             entries,
@@ -270,7 +338,9 @@ impl Inspector {
             breakdown,
             abis,
             detections,
-            versions: detect::versions(&apk, limits),
+            versions,
+            components,
+            native,
         })
     }
 }

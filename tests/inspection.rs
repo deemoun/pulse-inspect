@@ -294,3 +294,160 @@ fn handles_a_deflated_binary_manifest_and_no_dex() {
     assert_eq!(r.manifest.package, "dev.pulse.demo");
     assert_eq!(r.files(Category::Dex).count(), 0);
 }
+
+// Minimal ELF64 ET_DYN with one PT_LOAD and no section table.
+fn arm64() -> Vec<u8> {
+    let mut b = vec![0u8; 120];
+    b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    b[16] = 3;
+    b[18] = 183;
+    b[20] = 1;
+    b[32] = 64;
+    b[52] = 64;
+    b[54] = 56;
+    b[56] = 1;
+    b[64] = 1;
+    b[68] = 5;
+    b[96] = 120;
+    b[104] = 120;
+    b[113] = 64;
+    b
+}
+#[test]
+fn native_inventory_separates_bad_members_and_mismatched_abis() {
+    use pulse_inspect::NativeInspection;
+    let elf = arm64();
+    let bytes = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("lib/x86/liba.so", &elf),
+        ("lib/arm64-v8a/libb.so", &elf),
+        ("lib/arm64-v8a/libbad.so", b"bad"),
+    ]);
+    let r = inspect_bytes(&bytes).unwrap();
+    assert_eq!(r.native.len(), 3);
+    let info = r.libraries("arm64-v8a").next().unwrap().elf().unwrap();
+    assert_eq!(
+        (
+            info.bits,
+            info.machine,
+            info.abi_matches,
+            info.min_load_alignment
+        ),
+        (64, 183, Some(true), 16384)
+    );
+    assert_eq!(
+        r.libraries("x86")
+            .next()
+            .unwrap()
+            .elf()
+            .unwrap()
+            .abi_matches,
+        Some(false)
+    );
+    assert!(matches!(
+        r.native[1].inspection,
+        NativeInspection::Invalid { .. }
+    ));
+    assert_eq!(r.dependents("x86", "libc.so").count(), 0);
+    let limited = Inspector {
+        max_native_bytes: 120,
+        ..Default::default()
+    }
+    .inspect_bytes(&bytes)
+    .unwrap();
+    assert!(limited.native[0].elf().is_some());
+    assert!(matches!(
+        limited.native[2].inspection,
+        NativeInspection::Skipped { .. }
+    ));
+    let small = Inspector {
+        max_library_bytes: 119,
+        ..Default::default()
+    }
+    .inspect_bytes(&bytes)
+    .unwrap();
+    assert!(matches!(
+        small.native[0].inspection,
+        NativeInspection::Skipped { .. }
+    ));
+}
+#[test]
+fn hermes_header_corroborates_runtime_without_guessing_rn_version() {
+    let mut hbc = vec![0u8; 128];
+    hbc[..8].copy_from_slice(&0x1F1903C103BC1FC6u64.to_le_bytes());
+    hbc[8] = 96;
+    hbc[32] = 128;
+    let r = inspect_bytes(&archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("lib/arm64-v8a/libhermes.so", &arm64()),
+        ("assets/index.android.bundle", &hbc),
+    ]))
+    .unwrap();
+    let hermes = r
+        .detections
+        .iter()
+        .find(|h| h.technology == T::Hermes)
+        .unwrap();
+    assert_eq!(hermes.confidence, Confidence::Likely);
+    assert_eq!(r.components.len(), 1);
+    assert_eq!(r.components[0].component, "Hermes bytecode");
+    assert_eq!(r.components[0].version, "96");
+}
+#[test]
+fn flutter_versions_keep_both_sources_of_information() {
+    let mut elf = arm64();
+    elf.extend(b"\x003.11.5 (stable) (date) on \"android_arm64\"\x0042d3d75a56efe1a2e9902f52dc8006099c45d937\x00");
+    let path = "lib/arm64-v8a/libflutter.so";
+    let r = inspect_bytes(&archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        (path, &elf),
+    ]))
+    .unwrap();
+    assert_eq!(r.components.len(), 3);
+    assert!(r.components.iter().all(|v| v.source == path));
+    assert!(r.components.iter().any(|v| v.version == "3.41.9"));
+    assert!(r.components.iter().any(|v| v.version == "3.11.5"));
+}
+#[cfg(feature = "cli")]
+#[test]
+fn native_cli_filters() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.apk");
+    let elf = arm64();
+    std::fs::write(
+        &path,
+        archive(&[
+            ("AndroidManifest.xml", &manifest()),
+            ("lib/x86/liba.so", &elf),
+            ("lib/arm64-v8a/liba.so", &elf),
+        ]),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pulse-inspect"))
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&[
+        "--native",
+        "--json",
+        "--abi",
+        "arm64-v8a",
+        "--library",
+        "liba.so",
+    ]);
+    assert!(output.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v[0]["inspection"]["architecture"], "AArch64");
+    assert!(
+        String::from_utf8(run(&["--native", "--abi", "x86"]).stdout)
+            .unwrap()
+            .contains("MISMATCH")
+    );
+    assert_eq!(run(&["--abi", "x86"]).status.code(), Some(2));
+    assert_eq!(run(&["--native", "--top", "1"]).status.code(), Some(2));
+}

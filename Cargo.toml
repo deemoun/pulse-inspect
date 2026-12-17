@@ -1,6 +1,6 @@
 [package]
 name = "pulse-inspect"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Read-only Android APK inventory, technology detection and size reports"
@@ -16,6 +16,8 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
+goblin = { version = "0.10.7", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
+memchr = "2"
 apkscope = "0.2.0"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

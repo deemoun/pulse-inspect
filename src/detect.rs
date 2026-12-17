@@ -160,32 +160,3 @@ pub(super) fn detect(entries: &[Entry]) -> Vec<Detection> {
 
 const COMPOSE_RUNTIME: &str = "META-INF/androidx.compose.runtime_runtime.version";
 const COMPOSE_UI: &str = "META-INF/androidx.compose.ui_ui.version";
-
-/// Only read explicitly supported markers. A malformed optional field must
-/// never invalidate the rest of the inventory.
-pub(super) fn versions(
-    apk: &apkscope::Apk<'_>,
-    limits: apkscope::Limits,
-) -> BTreeMap<String, String> {
-    let mut buf = Vec::new();
-    let limits = limits.with_inflate_bytes(128);
-    [COMPOSE_RUNTIME, COMPOSE_UI]
-        .into_iter()
-        .filter_map(|path| {
-            let entry = apk.zip().by_name(path.as_bytes())?;
-            if entry.uncompressed_size() > 128 || entry.compressed_size() > 256 {
-                return None;
-            }
-            let read = apk.zip().read(&entry, &mut buf, &limits).ok()?;
-            if !read.crc_matches || read.data.len() as u64 != entry.uncompressed_size() {
-                return None;
-            }
-            let version = std::str::from_utf8(&read.data).ok()?.trim();
-            (version.starts_with(|c: char| c.is_ascii_digit())
-                && version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b)))
-            .then(|| (path.to_owned(), version.to_owned()))
-        })
-        .collect()
-}

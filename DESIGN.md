@@ -14,7 +14,7 @@ The first release targets a read-only overview for a desktop application. Both f
 
 PulseInspect builds its own inventory, grouping and evidence rules over apkscope. Independent evidence is counted by kind. For instance, two ABI copies of one runtime and a separate asset tree give two signals rather than three. Ordering is deterministic. A generic native library is insufficient to attribute an APK to a particular framework.
 
-## Local validation
+## Initial 0.1.0 validation
 
 The release binary was checked on macOS ARM64. Every non-directory path and its compressed and uncompressed sizes were compared with Python's zipfile reader.
 
@@ -24,4 +24,10 @@ The release binary was checked on macOS ARM64. Every non-directory path and its 
 | rkr.simplekeyboard.inputmethod | 494 | No recognized markers |
 | org.pulse.fixture | 6 | Three native libraries, no recognized framework |
 
-No APK files are included. Other framework patterns have synthetic test coverage. Real builds of each framework, renamed assets and split packages still need validation. The Rust 1.89 baseline is a target. The initial checks used stable Rust 1.99.1.
+No APK files are included. See [0.2.0 validation](VALIDATION.md) for real framework APKs. The Rust 1.89 baseline is a target. The initial checks used stable Rust 1.99.1.
+
+## 0.2.0 changes
+
+ELF parsing uses goblin, also used by apkscope. Each library is processed independently. Program metadata is serialized into owned Rust values without loading or executing any shared object. ELF and version detection share a bounded payload reader. Flutter banner and revision matching reuse the same decompressed library.
+
+JSON schema 2 adds native and components. Inspector gains two native budgets. For source compatibility with future settings, construct it with a struct update from Default. The application does not request a network connection. Refreshing the Flutter table is an explicit maintainer task.
