@@ -11,6 +11,7 @@
 #![warn(missing_docs)]
 
 mod analysis;
+pub mod deep;
 mod detect;
 mod explorer;
 mod job;
@@ -264,6 +265,106 @@ impl Inspector {
         bytes: &[u8],
         progress: &mut impl FnMut(Progress) -> bool,
     ) -> Result<Report, Error> {
+        let Inventory {
+            apk,
+            limits,
+            entries,
+            manifest,
+            abis,
+            breakdown,
+            total,
+        } = self.inventory(bytes, progress)?;
+        let apk_bytes = bytes.len() as u64;
+        let mut detections = detect::detect(&entries);
+        let mut components = version::scan(&apk, limits);
+        let explorer = explorer::scan(
+            &apk,
+            limits,
+            &entries,
+            &mut detections,
+            &mut components,
+            self.js_preview_bytes,
+            progress,
+        )?;
+        let native = native::scan(&apk, &entries, limits, self, progress, &mut components)?;
+        if !progress(Progress::Summarizing) {
+            return Err(Error::Cancelled);
+        }
+        let graph = analysis::graph(&native);
+        let sizes = analysis::sizes(&entries, &explorer)?;
+        if !progress(Progress::Complete) {
+            return Err(Error::Cancelled);
+        }
+        components.sort_by(|a, b| (&a.component, &a.source).cmp(&(&b.component, &b.source)));
+        let versions = components
+            .iter()
+            .filter(|c| c.source.ends_with(".version"))
+            .map(|c| (c.source.clone(), c.version.clone()))
+            .collect();
+        Ok(Report {
+            schema_version: 3,
+            explorer,
+            sizes,
+            graph,
+            apk_bytes,
+            manifest,
+            entries,
+            total,
+            breakdown,
+            abis,
+            detections,
+            versions,
+            components,
+            native,
+        })
+    }
+}
+fn library(path: &str) -> Option<(&str, &str)> {
+    let (abi, name) = path.strip_prefix("lib/")?.split_once('/')?;
+    (name.ends_with(".so") && !name.contains('/')).then_some((abi, name))
+}
+fn category(path: &str) -> Category {
+    if path == "AndroidManifest.xml" {
+        return Category::Manifest;
+    }
+    if let Some(index) = path
+        .strip_prefix("classes")
+        .and_then(|s| s.strip_suffix(".dex"))
+        && (index.is_empty()
+            || (!index.starts_with('0')
+                && index.parse::<u32>().is_ok_and(|n| n >= 2)
+                && index.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return Category::Dex;
+    }
+    if library(path).is_some() {
+        Category::Native
+    } else if path.starts_with("assets/") {
+        Category::Assets
+    } else if path.starts_with("res/") || path == "resources.arsc" {
+        Category::Resources
+    } else if path.starts_with("META-INF/") {
+        Category::Metadata
+    } else {
+        Category::Other
+    }
+}
+
+struct Inventory<'a> {
+    apk: Apk<'a>,
+    limits: Limits,
+    entries: Vec<Entry>,
+    manifest: ManifestInfo,
+    abis: BTreeMap<String, Totals>,
+    breakdown: BTreeMap<Category, Totals>,
+    total: Totals,
+}
+impl Inspector {
+    fn inventory<'a>(
+        &self,
+        bytes: &'a [u8],
+        progress: &mut impl FnMut(Progress) -> bool,
+    ) -> Result<Inventory<'a>, Error> {
         let apk_bytes = bytes.len() as u64;
         if apk_bytes > self.max_bytes {
             return Err(Error::TooLarge(self.max_bytes));
@@ -347,77 +448,15 @@ impl Inspector {
         }
         let manifest = manifest::read(&apk, &limits)?;
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let mut detections = detect::detect(&entries);
-        let mut components = version::scan(&apk, limits);
-        let explorer = explorer::scan(
-            &apk,
+
+        Ok(Inventory {
+            apk,
             limits,
-            &entries,
-            &mut detections,
-            &mut components,
-            self.js_preview_bytes,
-            progress,
-        )?;
-        let native = native::scan(&apk, &entries, limits, self, progress, &mut components)?;
-        if !progress(Progress::Summarizing) {
-            return Err(Error::Cancelled);
-        }
-        let graph = analysis::graph(&native);
-        let sizes = analysis::sizes(&entries, &explorer)?;
-        if !progress(Progress::Complete) {
-            return Err(Error::Cancelled);
-        }
-        components.sort_by(|a, b| (&a.component, &a.source).cmp(&(&b.component, &b.source)));
-        let versions = components
-            .iter()
-            .filter(|c| c.source.ends_with(".version"))
-            .map(|c| (c.source.clone(), c.version.clone()))
-            .collect();
-        Ok(Report {
-            schema_version: 3,
-            explorer,
-            sizes,
-            graph,
-            apk_bytes,
-            manifest,
             entries,
-            total,
-            breakdown,
+            manifest,
             abis,
-            detections,
-            versions,
-            components,
-            native,
+            breakdown,
+            total,
         })
-    }
-}
-fn library(path: &str) -> Option<(&str, &str)> {
-    let (abi, name) = path.strip_prefix("lib/")?.split_once('/')?;
-    (name.ends_with(".so") && !name.contains('/')).then_some((abi, name))
-}
-fn category(path: &str) -> Category {
-    if path == "AndroidManifest.xml" {
-        return Category::Manifest;
-    }
-    if let Some(index) = path
-        .strip_prefix("classes")
-        .and_then(|s| s.strip_suffix(".dex"))
-        && (index.is_empty()
-            || (!index.starts_with('0')
-                && index.parse::<u32>().is_ok_and(|n| n >= 2)
-                && index.bytes().all(|b| b.is_ascii_digit())))
-    {
-        return Category::Dex;
-    }
-    if library(path).is_some() {
-        Category::Native
-    } else if path.starts_with("assets/") {
-        Category::Assets
-    } else if path.starts_with("res/") || path == "resources.arsc" {
-        Category::Resources
-    } else if path.starts_with("META-INF/") {
-        Category::Metadata
-    } else {
-        Category::Other
     }
 }

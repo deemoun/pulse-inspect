@@ -656,3 +656,148 @@ fn full_js_and_assembly_store() {
         .is_empty()
     );
 }
+#[test]
+fn lazy_search_cache_export_and_parallel() {
+    use pulse_inspect::deep::{Budget, Session};
+    let raw = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("assets/a.json", br#"{"message":"hello"}"#),
+        ("assets/b.txt", b"hello"),
+        ("assets/bad.dll", b"MZ"),
+    ]);
+    let s = Session::new(&raw, Budget::default()).unwrap();
+    assert_eq!(
+        s.children("assets/").unwrap(),
+        ["assets/a.json", "assets/b.txt", "assets/bad.dll"]
+    );
+    let a = s.open("assets/a.json").unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &a,
+        &s.open("assets/a.json").unwrap()
+    ));
+    let paths = ["assets/a.json", "assets/b.txt", "assets/bad.dll"];
+    let matches = s.search(&paths, "HELLO", 5);
+    assert_eq!(matches.len(), 3);
+    assert_eq!(s.search_all("hello", 5), matches);
+    assert!(matches["assets/bad.dll"].is_err());
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    s.parallel(&paths, |_, r| {
+        if r.is_ok() {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    assert_eq!(count.into_inner(), 2);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("new");
+    s.export(paths[1], &dest).unwrap();
+    assert!(s.export(paths[0], &dest).is_err());
+    assert_eq!(std::fs::read(dest).unwrap(), b"hello");
+    assert!(s.read("assets/../x").is_err());
+    let small = Session::new(
+        &raw,
+        Budget {
+            member: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(small.open(paths[1]).is_err());
+}
+#[test]
+fn codec_font_and_manifest_links() {
+    let data = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("AssetManifest.bin", &[13, 1, 7, 1, b'a', 12, 1, 7, 1, b'b']),
+        ("AssetManifest.json", br#"{"a":["b"]}"#),
+        (
+            "FontManifest.json",
+            br#"[{"family":"MyFont","fonts":[{"asset":"f.ttf","weight":700}]}]"#,
+        ),
+        ("bad/AssetManifest.bin", &[13, 255, 1]),
+    ]);
+    let s = pulse_inspect::deep::Session::new(&data, Default::default()).unwrap();
+    for p in ["AssetManifest.bin", "AssetManifest.json"] {
+        assert_eq!(
+            s.open(p).unwrap().items[0].links,
+            ["assets/flutter_assets/b"]
+        );
+    }
+    assert_eq!(
+        s.open("FontManifest.json").unwrap().items[0].links,
+        ["assets/flutter_assets/f.ttf"]
+    );
+    assert!(s.open("bad/AssetManifest.bin").is_err());
+}
+#[test]
+fn metro_maps_and_malformed_members() {
+    let data=archive(&[("AndroidManifest.xml",&manifest()),("a.map",br#"{"version":3,"sources":["foo.ts"],"sourcesContent":["x"]}"#),("b.map",br#"{"version":3,"sections":[{"offset":{"line":0,"column":3},"map":{"version":3,"sources":["foo.ts"]}}]}"#),("a.js",b"__d(function(){return 1},42,[]);"),("bad.bundle",b"\xe5\xd1\x0b\xfb"),("kernel_blob.bin",b"asdf"),("level0",b"bad"),("test",b"UnityFS\0")]);
+    let s = pulse_inspect::deep::Session::new(&data, Default::default()).unwrap();
+    for p in ["a.map", "b.map"] {
+        assert_eq!(s.open(p).unwrap().items[0].name, "foo.ts");
+    }
+    let js = s.open("a.js").unwrap();
+    assert_eq!(js.items[0].name, "42");
+    assert!(js.items[1].fields.as_str().unwrap().contains("return 1;"));
+    for p in ["bad.bundle", "kernel_blob.bin", "level0", "test"] {
+        assert!(s.open(p).is_err(), "{p}");
+    }
+}
+#[test]
+fn il2cpp_class_method_links() {
+    let mut b = vec![0; 512];
+    for (p, n) in [
+        (0, 0xfab11bafu32),
+        (4, 29),
+        (24, 192),
+        (28, 14),
+        (48, 256),
+        (52, 32),
+        (160, 300),
+        (164, 88),
+        (168, 400),
+        (172, 40),
+        (256, 4),
+        (300, 2),
+        (400, 0),
+        (412, 1),
+    ] {
+        b[p..p + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    b[192..198].copy_from_slice(b"A\0B\0C\0");
+    let data = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("global-metadata.dat", &b),
+    ]);
+    let s = pulse_inspect::deep::Session::new(&data, Default::default()).unwrap();
+    let doc = s.open("global-metadata.dat").unwrap();
+    assert_eq!(doc.items[3].name, "C");
+    assert_eq!(doc.resolve(&doc.items[3].links[0]).unwrap().name, "B");
+}
+#[test]
+fn hbc_reads_small_function_and_rejects_truncation() {
+    let mut b = vec![0; 150];
+    b[..8].copy_from_slice(&0x1F1903C103BC1FC6u64.to_le_bytes());
+    b[8] = 96;
+    b[32] = 150;
+    b[40] = 1;
+    b[52] = 1;
+    b[60] = 1;
+    b[128] = 149;
+    b[132] = 1;
+    b[147] = 1;
+    b[148] = b'x';
+    let raw = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("a.bundle", &b),
+        ("bad.bundle", &b[..146]),
+    ]);
+    let s = pulse_inspect::deep::Session::new(&raw, Default::default()).unwrap();
+    let doc = s.open("a.bundle").unwrap();
+    assert_eq!(doc.resolve("#string:0").unwrap().name, "x");
+    assert_eq!(
+        s.disassemble("a.bundle", 0).unwrap().items[0].name,
+        "Unreachable"
+    );
+    assert!(s.disassemble("a.bundle", 1).is_err());
+    assert!(s.open("bad.bundle").is_err());
+}

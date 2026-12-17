@@ -249,10 +249,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .action(ArgAction::SetTrue)
                 .help("Show progress on stderr"),
         )
-        .group(
-            clap::ArgGroup::new("view")
-                .args(["native", "compare", "explore", "graph", "sizes", "top"]),
-        )
+        .group(clap::ArgGroup::new("view").args([
+            "native", "compare", "explore", "graph", "sizes", "top", "open", "search",
+        ]))
         .arg(
             Arg::new("large-native")
                 .long("large-native")
@@ -266,7 +265,86 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .action(ArgAction::SetTrue)
                 .help("Include recognized JS text up to the bundle input limits"),
         )
+        .arg(
+            Arg::new("open")
+                .long("open")
+                .value_name("MEMBER")
+                .help("Read a framework document as JSON. Use outer!/inner for UnityFS"),
+        )
+        .arg(
+            Arg::new("function")
+                .long("function")
+                .requires("open")
+                .value_parser(value_parser!(usize))
+                .help("Decode one HBC v96 function"),
+        )
+        .arg(
+            Arg::new("export")
+                .long("export")
+                .requires("open")
+                .conflicts_with("function")
+                .value_parser(value_parser!(PathBuf))
+                .help("Write raw member to a new file"),
+        )
+        .arg(
+            Arg::new("search")
+                .long("search")
+                .help("Search framework documents, returning zero-based record indices"),
+        )
+        .arg(
+            Arg::new("member")
+                .long("member")
+                .requires("search")
+                .action(ArgAction::Append)
+                .help("Limit search to these paths"),
+        )
+        .arg(
+            Arg::new("thumbnail")
+                .long("thumbnail")
+                .requires("open")
+                .conflicts_with_all(["export", "function"])
+                .value_parser(value_parser!(PathBuf))
+                .help("Write a PNG preview to a new file"),
+        )
         .get_matches();
+    if args.contains_id("open") || args.contains_id("search") {
+        use std::io::Read;
+        let file = std::fs::File::open(args.get_one::<PathBuf>("apk").unwrap())?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > 512 << 20 {
+            return Err("expected a regular APK up to 512 MiB".into());
+        }
+        let mut b = Vec::with_capacity(metadata.len() as usize + 1);
+        file.take((512 << 20) + 1).read_to_end(&mut b)?;
+        let session = pulse_inspect::deep::Session::new(&b, Default::default())?;
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        if let Some(p) = args.get_one::<String>("open") {
+            if let Some(dest) = args.get_one::<PathBuf>("thumbnail") {
+                let png = session.thumbnail(p)?;
+                std::fs::File::create_new(dest)?.write_all(&png)?;
+                return Ok(());
+            }
+            if let Some(dest) = args.get_one::<PathBuf>("export") {
+                session.export(p, dest)?;
+                return Ok(());
+            }
+            if let Some(i) = args.get_one::<usize>("function") {
+                session.disassemble(p, *i)?.export(&mut out)?;
+            } else {
+                session.open(p)?.export(&mut out)?;
+            }
+        } else if let Some(q) = args.get_one::<String>("search") {
+            let hits = if let Some(ps) = args.get_many::<String>("member") {
+                session.search(&ps.map(String::as_str).collect::<Vec<_>>(), q, 500)
+            } else {
+                session.search_all(q, 500)
+            };
+            serde_json::to_writer(&mut out, &hits)?;
+        }
+        writeln!(out)?;
+        out.flush()?;
+        return Ok(());
+    }
     let mut inspector = pulse_inspect::Inspector::default();
     if args.get_flag("full-js") {
         inspector.js_preview_bytes = 48 << 20;

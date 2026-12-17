@@ -2,7 +2,7 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.3.0 is local development work. The package has `publish = false`. No distribution license has been selected.
+Version 0.4.0 is local development work. The package has `publish = false`. No distribution license has been selected.
 
 ## Try the CLI
 
@@ -15,6 +15,63 @@ cargo run --release --locked -- app.apk --json > report.json
 ```
 
 The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. The default JSON report contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
+
+## Deep analysis in 0.4.0
+
+Use a session when opening one member at a time. Ordinary reports keep schema 3. Deep commands produce a separate JSON document with a path, typed records and diagnostics. They never run the application.
+
+```sh
+pulse-inspect app.apk --open assets/flutter_assets/AssetManifest.bin
+pulse-inspect app.apk --open assets/flutter_assets/assets/img/logo-128.png --thumbnail preview.png
+pulse-inspect app.apk --open 'assets/bin/Data/data.unity3d!/level0'
+pulse-inspect app.apk --open assets/bin/Data/Managed/Assembly-CSharp.dll
+pulse-inspect app.apk --open assets/bin/Data/Managed/Metadata/global-metadata.dat
+pulse-inspect app.apk --open assets/index.android.bundle --function 0
+pulse-inspect app.apk --search MaterialIcons
+pulse-inspect app.apk --search Main --member assets/index.android.bundle
+pulse-inspect app.apk --open assets/flutter_assets/FontManifest.json --export fonts.json
+```
+
+```rust
+use pulse_inspect::deep::Session;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = std::fs::read("app.apk")?;
+    let session = Session::new(&bytes, Default::default())?;
+    for child in session.children("assets/")? {
+        println!("{child}");
+    }
+    let doc = session.open("assets/flutter_assets/FontManifest.json")?;
+    for item in &doc.items {
+        println!("{} {} {:?}", item.kind, item.name, item.links);
+    }
+    Ok(())
+}
+```
+
+### Framework documents
+
+| Family | Supported inspection |
+| --- | --- |
+| Flutter | Binary StandardMessageCodec asset maps and JSON manifests, font families and variants, gzip license sections and package names, VM and isolate snapshot headers, feature flags and build-mode candidates, Kernel component and library offsets. |
+| Unity | UnityFS directories and nested files, SerializedFile versions and object IDs, scene GameObjects and component links, asset names, class IDs and sizes for textures, audio, materials and text. Mono PE/CLI type and method names, IL2CPP image, namespace, class and method inventories. |
+| React Native | Hermes v96 headers, function metadata, UTF-8/UTF-16 string tables and single-function disassembly. Metro text modules and indexed RAM records, formatted JS, source map v3 paths and embedded sources including indexed maps. |
+| Resources | UTF-8 text, JSON and ARB, PNG/JPEG/GIF/WebP thumbnails, raw payload export. |
+
+### GUI integration
+
+- Keep the input alive for the session. Opening it validates the manifest and ZIP inventory. Documents load lazily. The CLI reads the full APK into memory on each invocation.
+- Use `children` for directories and UnityFS mounts. Use `open` for cached documents. `Item.links` contains member paths and record references. `Document::resolve` resolves local class, string and Unity object references. External references remain identifiers.
+- `search_all` covers APK assets, DLLs, Dart payloads and selected UnityFS children. `search` takes explicit members. The CLI caps matches at 500 and returns zero-based item indices grouped by path. Failed probes retain their error.
+- `parallel` processes selected documents on up to two scoped threads. Call it from a worker because it waits for completion. `decode_function` reuses caller-held HBC bytes when browsing multiple functions.
+- Use `Document::export` for JSON, `Session::export` for original bytes and `thumbnail` for a PNG. File exports require a new destination. Source text and license data can appear in reports.
+- Default budgets allow 64 MiB per member, 128 MiB per expanded UnityFS bundle and approximately 64 MiB of cached documents. The cache retains at most 128 documents. Limits also apply to decoded records (250,000 per document), license expansion (16 MiB), and JS formatting (16 MiB). These limits do not bound total RSS, especially with caller-held documents or parallel work.
+
+### Compatibility
+
+Build modes are inferred from Kernel and snapshot flags. A profile candidate needs further verification. The Kernel reader indexes libraries without reconstructing Dart source. Unity scene reading targets modern little-endian player data. Mono supports compressed metadata tables. IL2CPP supports fixed v27/v29 records and the tested compact v108 layout (72-byte types, 32-byte methods, 54-byte images). Other layouts may return a diagnostic. Asset browsing lists serialized records without rendering Unity scenes. Hermes disassembly targets v96 only. Source maps recover available paths and sources without fetching remote URLs or translating instruction locations. The session supports one UnityFS nesting level.
+
+See [validation and benchmark results](DEEP-VALIDATION.md) and the [Rust verification example](examples/deep.rs).
 
 ## Framework Explorer
 
@@ -49,7 +106,7 @@ Each result includes a path, ABI directory and sizes. A parsed library has an EL
 
 ## Use the library
 
-Add a local dependency from a sibling project. Disable the default CLI feature to omit Clap and the JSON writer.
+Add a local dependency from a sibling project. Disable the default CLI feature to omit Clap and the executable.
 
 ```toml
 [dependencies]
@@ -107,7 +164,7 @@ Use `--large-native` for engine-heavy APKs. It raises the per-ELF and aggregate 
 
 Optional version probes read up to 128 bytes per META-INF marker, 16 MiB per Unity file and 48 MiB for the Android bundle. JS probes cover up to 32 bundles and 64 MiB combined. PulseInspect examines at most 16 DEX files with a 32 MiB individual and 96 MiB combined budget. Large or unreadable optional sources may yield no version. ZIP sizes are declared values. CRC checks cover decoded data only. These budgets limit input sizes, not peak process memory.
 
-The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.3.0.
+The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.4.0.
 
 ## Development
 
