@@ -2,7 +2,7 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.5.0 is local development work. The package has `publish = false`. No distribution license has been selected.
+Version 0.5.0 is available from source under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
 
 ## Try the CLI
 
@@ -217,3 +217,13 @@ cargo run --example inventory --no-default-features -- app.apk
 ```
 
 Tests build their own ZIP containers and binary XML in memory. They require no external APKs. See [the design notes](DESIGN.md) for dependency choices and validation.
+
+## License
+
+Copyright © 2026 Dmitry Yarygin.
+
+PulseInspect is free software. You may redistribute and modify it under the terms of version 3 only of the GNU General Public License, as published by the Free Software Foundation.
+
+PulseInspect is distributed without any warranty, including the implied warranties of merchantability or fitness for a particular purpose. See the [full license](LICENSE) for details.
+
+Third-party dependencies retain their respective licenses.
