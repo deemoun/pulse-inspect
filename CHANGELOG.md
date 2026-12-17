@@ -1,8 +1,8 @@
 # Changes
 
-## 1.0.0 · unreleased
+## 1.0.0
 
-First stable library and CLI candidate. Includes the 0.9 functionality below. The manual workflow checks installation from the packaged source against the current version on each platform.
+First stable library and CLI release. Includes the 0.9 functionality below. The manual workflow checks installation from the packaged source against the current version on each platform.
 
 ## 0.9.0 · development milestone
 

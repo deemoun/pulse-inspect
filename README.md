@@ -2,7 +2,15 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 1.0.0 is being prepared under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
+[crates.io](https://crates.io/crates/pulse-inspect) · [API documentation](https://docs.rs/pulse-inspect/1.0.0/pulse_inspect/) · [Download binaries](https://github.com/deemoun/pulse-inspect/releases/tag/v1.0.0) · [GPL-3.0-only](LICENSE)
+
+## Install
+
+Download the archive for your operating system and CPU from the release page, extract it and run `pulse-inspect --help`. To install the CLI from source with Cargo and a C toolchain, run
+
+```sh
+cargo install pulse-inspect --version 1.0.0 --locked
+```
 
 ## Try the CLI
 
@@ -254,11 +262,11 @@ Each result includes a path, ABI directory and sizes. A parsed library has an EL
 
 ## Use the library
 
-Add a local dependency from a sibling project. Disable the default CLI feature to omit Clap and the executable.
+Add the crate to your Cargo.toml. Disable the default CLI feature to omit Clap and the executable.
 
 ```toml
 [dependencies]
-pulse-inspect = { path = "../PulseInspect", default-features = false }
+pulse-inspect = { version = "1.0", default-features = false }
 ```
 
 ```rust

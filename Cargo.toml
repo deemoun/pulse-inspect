@@ -10,7 +10,7 @@ categories = ["command-line-utilities", "development-tools", "parser-implementat
 include = ["src/**", "examples/**", "tests/**", "scripts/**", "*.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
 license = "GPL-3.0-only"
 repository = "https://github.com/deemoun/pulse-inspect"
-publish = false
+publish = ["crates-io"]
 
 [package.metadata.docs.rs]
 all-features = true
