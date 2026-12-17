@@ -24,7 +24,10 @@ jobs:
         shell: bash
         run: |
           set -eu
-          cargo +stable install --locked --path target/package/pulse-inspect-0.9.0 --root "$RUNNER_TEMP/pulse"
+          version=$(cargo +stable pkgid --offline | awk -F '@' '{print $NF}')
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo +stable install --locked --path "target/package/pulse-inspect-$version" --root "$RUNNER_TEMP/pulse"
+          "$RUNNER_TEMP/pulse/bin/pulse-inspect" --version | grep -F "$version"
           "$RUNNER_TEMP/pulse/bin/pulse-inspect" --help
       - uses: actions/upload-artifact@v4
         with:

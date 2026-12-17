@@ -2,7 +2,7 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.9.0 is in local development under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
+Version 1.0.0 is being prepared under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
 
 ## Try the CLI
 
@@ -16,9 +16,9 @@ cargo run --release --locked -- app.apk --json > report.json
 
 The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. The default JSON report contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
 
-## What's new in 0.9.0
+## Highlights for 1.0.0
 
-[Changes](CHANGELOG.md) · [Migration guide](MIGRATION.md) · [Benchmarks and coverage](VALIDATION-0.9.md) · [Workspace example](examples/workspace.rs)
+[Release notes](RELEASE-1.0.md) · [Changes](CHANGELOG.md) · [Migration guide](MIGRATION.md) · [Benchmarks and coverage](VALIDATION-0.9.md) · [Workspace example](examples/workspace.rs)
 
 ```sh
 cargo run --release --locked -- app.apk --framework capabilities
@@ -33,7 +33,7 @@ cargo run --release --locked --example workspace -- app.apk
 - Explore Unity references with `unity_target`, `scene_path`, `scene_diff`, `shader_info` and `prefab_details`. Export unrotated sprite rectangles and meshes with normals, UVs and an optional PNG base color texture.
 - For large compressed libraries, choose `Backing::Persistent` with the indexed feature to reuse Deflate checkpoints on disk. The first pass still reads the entire stream.
 
-## Existing 0.8 features
+## Additional features
 
 - **Desktop** — expand folders and documents on demand with `desktop::Key`, follow local links with `expand`, search selected documents with `search_documents`, and use `preview` for media or document rows. The [worker example](examples/desktop.rs) returns data to the UI thread. Scope saved IDs to one APK. Row ordinals can change after a rebuild. The [Index schema](src/index.schema.json) covers summary caches. `refresh_index` rebuilds stale 0.7 summaries from the current APK.
 - **Flutter** — `Kernel::analyze` adds superclass edges, imports, exports, aliases and widget discovery. Direct superclass resolution skips complex annotations and generic declarations it cannot decode. `flutter(true)` checks implemented plugin interfaces and name candidates. Use `asset_references` for resolved manifest paths and `Framework::compare` for version, plugin and file changes. AOT snapshot records include file and virtual locations. Opening a v7 Rive member returns selected artboards, animations and state machine records up to the first unsupported property.

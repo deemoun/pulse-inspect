@@ -1,4 +1,10 @@
-# Moving from 0.8 to 0.9
+# Moving to 1.0
+
+## From 0.9
+
+No API changes are required. Refresh cached indexes and recreate saved record bookmarks because the parser fingerprint includes the package version. The release candidate uses the same inventory and envelope schemas.
+
+## From 0.8
 
 Keep the existing single-APK entry points. The default CLI and library feature selection are unchanged. Pin the minor version when adopting a pre-1.0 release. The minimum toolchain for the default package is Rust 1.89. The optional Lottie renderer requires 1.92.
 

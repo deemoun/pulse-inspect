@@ -1,6 +1,6 @@
-# PulseInspect 0.9.0
+# PulseInspect 1.0.0
 
-Draft notes for a future GitHub release. No binaries or APKs are included in this file.
+PulseInspect inspects a single Android APK offline from Rust or the command line. It reports framework evidence, archive contents and native libraries without executing the app. This release is pending publication.
 
 - Explore what an APK contains with `--framework summary` and `--framework capabilities`. Use `--framework components` for concatenated Dart Kernel or `--framework types` for supported v60 type headers.
 - Browse widget ancestry, package dependencies, JSON routes and localizations. Flutter release builds expose assets and snapshot metadata where present. These views do not reconstruct Dart source.
