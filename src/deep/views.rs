@@ -68,7 +68,7 @@ pub fn lookup(map: &[u8], line: u32, col: u32) -> Result<Option<SourcePosition>>
     }))
 }
 #[cfg(feature = "unity")]
-fn sibling(path: &str, stream: &str) -> Result<String> {
+pub(super) fn sibling(path: &str, stream: &str) -> Result<String> {
     let filename = stream
         .rsplit('/')
         .next()
@@ -162,7 +162,7 @@ impl Session<'_> {
         {
             return Err("invalid texture dimensions or pixel limit".into());
         }
-        let rgba = if matches!(format, 10 | 12 | 25..=27 | 34 | 45..=59) {
+        let rgba = if matches!(format, 10 | 12 | 25..=27 | 34 | 41..=59) {
             let mut pixels = vec![0; (width * height) as usize];
             if format >= 48 {
                 let block = [4, 5, 6, 8, 10, 12][(format as usize - 48) % 6];
@@ -183,6 +183,10 @@ impl Session<'_> {
                     26 => texture2ddecoder::decode_bc4,
                     27 => texture2ddecoder::decode_bc5,
                     34 => texture2ddecoder::decode_etc1,
+                    41 => texture2ddecoder::decode_eacr,
+                    42 => texture2ddecoder::decode_eacr_signed,
+                    43 => texture2ddecoder::decode_eacrg,
+                    44 => texture2ddecoder::decode_eacrg_signed,
                     45 => texture2ddecoder::decode_etc2_rgb,
                     46 => texture2ddecoder::decode_etc2_rgba1,
                     _ => texture2ddecoder::decode_etc2_rgba8,
@@ -211,6 +215,11 @@ impl Session<'_> {
     /// Return a single Unity AudioClip as Ogg Vorbis or WAV preview data.
     #[cfg(feature = "unity")]
     pub fn audio(&self, path: &str, id: i64) -> Result<Vec<u8>> {
+        self.audio_with_limit(path, id, 16 << 20)
+    }
+    /// Export the full single-stream FSB5 clip, bounded by both the caller and session.
+    #[cfg(feature = "unity")]
+    pub fn audio_with_limit(&self, path: &str, id: i64, max_bytes: usize) -> Result<Vec<u8>> {
         let f = self.serialized_file(path)?;
         let o = f
             .object(id)
@@ -227,8 +236,8 @@ impl Session<'_> {
         };
         let start = number(q)?;
         let size = number(q + 8)?;
-        if size > 16 << 20 {
-            return Err("audio preview limit".into());
+        if size > max_bytes.min(self.budget.member) {
+            return Err("audio input limit".into());
         }
         let buf = self.payload(&sibling(path, name)?)?;
         let fsb = slice(&buf, start, size)?;

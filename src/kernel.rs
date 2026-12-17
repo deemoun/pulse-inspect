@@ -1,10 +1,10 @@
-//! Dart Kernel 54/60/69/74 component index, canonical names and library dependencies.
+//! Dart Kernel 54/60/69/74/75/77/82 component index, canonical names and library dependencies.
 //! Layout reference <https://github.com/dart-lang/sdk/blob/2.13.0/pkg/kernel/binary.md>
 use crate::{InspectError, InspectResult};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 fn bad() -> InspectError {
-    InspectError::Invalid("malformed Kernel 54/60/69/74 index".into())
+    InspectError::Invalid("malformed Kernel 54/60/69/74/75/77/82 index".into())
 }
 fn be(b: &[u8], i: usize) -> InspectResult<usize> {
     Ok(u32::from_be_bytes(
@@ -81,23 +81,37 @@ fn offsets(b: &[u8], end: usize, start: usize) -> InspectResult<(usize, Vec<usiz
     Ok((p, list))
 }
 impl Kernel {
-    /// Parse a 54/60/69/74 component. Other revisions retain the legacy library span viewer.
+    /// Parse a 54/60/69/74/75/77/82 component. Other revisions retain the legacy library span viewer.
     pub fn parse(b: &[u8]) -> InspectResult<Self> {
         Ok(Self::analyze(b)?.kernel)
     }
     /// Decode import modifiers and supported superclass types.
     pub fn analyze(b: &[u8]) -> InspectResult<Analysis> {
+        Self::analyze_inner(b, None)
+    }
+    /// Decode supported v60 class headers. Unsupported expressions are counted as skipped.
+    pub fn types(b: &[u8]) -> InspectResult<TypeIndex> {
+        if be(b, 4)? != 60 {
+            return Err(InspectError::Invalid(
+                "type headers require Kernel 60".into(),
+            ));
+        }
+        let mut index = TypeIndex::default();
+        Self::analyze_inner(b, Some(&mut index))?;
+        Ok(index)
+    }
+    fn analyze_inner(b: &[u8], mut types: Option<&mut TypeIndex>) -> InspectResult<Analysis> {
         let version = be(b, 4)?;
         let mut links = Vec::new();
         let mut parents = BTreeMap::new();
         let mut unresolved = 0;
         if b.len() < 56
             || be(b, 0)? != 0x90abcdef
-            || !matches!(version, 54 | 60 | 69 | 74)
+            || !matches!(version, 54 | 60 | 69 | 74 | 75 | 77 | 82)
             || be(b, b.len() - 4)? != b.len()
         {
             return Err(InspectError::Invalid(
-                "expected single Dart Kernel 54/60/69/74 component".into(),
+                "expected single Dart Kernel 54/60/69/74/75/77/82 component".into(),
             ));
         }
         let (index, libs) = offsets(b, b.len() - 4, 18)?;
@@ -200,6 +214,43 @@ impl Kernel {
                     let &(owner, name) = names.get(id).ok_or_else(bad)?;
                     Ok(format!("{}#{name}", get(owner)?))
                 };
+                if let Some(out) = types.as_deref_mut() {
+                    let end = be(b, classes_idx + (k + 1) * 4)?;
+                    let mut header = Reader(b.get(at + 1..end).ok_or_else(bad)?);
+                    header.uint()?;
+                    match header.type_header() {
+                        Ok((params, base, mixin, interfaces)) => {
+                            let key = qualified(id)?;
+                            let mut charge = |s: String| -> InspectResult<String> {
+                                limit =
+                                    limit.checked_sub(s.len() + 64).ok_or(InspectError::Limit)?;
+                                Ok(s)
+                            };
+                            let key = charge(key)?;
+                            let parameters = params
+                                .into_iter()
+                                .map(|i| charge(string(i)?.into()))
+                                .collect::<InspectResult<_>>()?;
+                            let mut resolve = |i| charge(qualified(i)?);
+                            let superclass = base.map(&mut resolve).transpose()?;
+                            let mixin = mixin.map(&mut resolve).transpose()?;
+                            let interfaces = interfaces
+                                .into_iter()
+                                .map(resolve)
+                                .collect::<InspectResult<_>>()?;
+                            out.classes.insert(
+                                key,
+                                ClassHeader {
+                                    parameters,
+                                    superclass,
+                                    mixin,
+                                    interfaces,
+                                },
+                            );
+                        }
+                        Err(_) => out.skipped += 1,
+                    }
+                }
                 if let Ok(Some(parent)) = class.parent() {
                     let key = qualified(id)?;
                     let base = qualified(parent)?;
@@ -352,5 +403,203 @@ impl Analysis {
             .iter()
             .filter(|d| d.library == uri && d.class.as_deref() == Some(name))
             .collect()
+    }
+}
+
+/// A debug component with its archive-member-relative position.
+#[derive(Debug, Serialize)]
+pub struct Component {
+    /// First byte of the component.
+    pub offset: usize,
+    /// Component byte count.
+    pub size: usize,
+    /// Exact revision from the header.
+    pub version: usize,
+    /// Detailed analysis for recognized layouts only.
+    pub analysis: Option<Analysis>,
+}
+impl Kernel {
+    /// Walk concatenated components in source order. Unknown revisions retain their bounds.
+    pub fn components(bytes: &[u8]) -> InspectResult<Vec<Component>> {
+        let mut end = bytes.len();
+        let mut parts = Vec::new();
+        if end == 0 {
+            return Err(InspectError::Invalid("empty Kernel".into()));
+        }
+        while end != 0 {
+            if parts.len() >= 128 {
+                return Err(InspectError::Limit);
+            }
+            let size = be(
+                bytes,
+                end.checked_sub(4)
+                    .ok_or_else(|| InspectError::Invalid("Kernel footer".into()))?,
+            )?;
+            let offset = end
+                .checked_sub(size)
+                .filter(|_| size >= 12)
+                .ok_or_else(|| InspectError::Invalid("Kernel size".into()))?;
+            let part = &bytes[offset..end];
+            if be(part, 0)? != 0x90abcdef {
+                return Err(InspectError::Invalid("Kernel magic".into()));
+            }
+            let version = be(part, 4)?;
+            let analysis = if matches!(version, 54 | 60 | 69 | 74 | 75 | 77 | 82) {
+                Some(Self::analyze(part)?)
+            } else {
+                None
+            };
+            parts.push(Component {
+                offset,
+                size,
+                version,
+                analysis,
+            });
+            end = offset;
+        }
+        parts.reverse();
+        Ok(parts)
+    }
+}
+impl Analysis {
+    /// Direct derived types grouped by superclass, preserving qualified names.
+    pub fn subclasses(&self) -> BTreeMap<&str, Vec<&str>> {
+        let mut out = BTreeMap::<&str, Vec<&str>>::new();
+        for (child, parent) in &self.parents {
+            out.entry(parent).or_default().push(child)
+        }
+        out
+    }
+    /// Resolved Widget descendants grouped by direct parent.
+    pub fn widget_tree(&self) -> BTreeMap<&str, Vec<&str>> {
+        let mut out = BTreeMap::<&str, Vec<&str>>::new();
+        for child in self.widgets() {
+            out.entry(&self.parents[child]).or_default().push(child)
+        }
+        out
+    }
+    /// Deduplicated direct import/export edges between distinct packages.
+    pub fn package_edges(&self) -> BTreeMap<&str, BTreeSet<&str>> {
+        fn package(uri: &str) -> Option<&str> {
+            Some(uri.strip_prefix("package:")?.split_once('/')?.0)
+        }
+        let mut out = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for edge in &self.links {
+            if let (Some(a), Some(b)) = (package(&edge.from), package(&edge.to))
+                && a != b
+            {
+                out.entry(a).or_default().insert(b);
+            }
+        }
+        out
+    }
+}
+
+/// Qualified class relationships from supported Dart v60 headers.
+#[derive(Debug, Serialize, Default)]
+pub struct TypeIndex {
+    /// URI and class name, joined by a hash.
+    pub classes: BTreeMap<String, ClassHeader>,
+    /// Headers with unsupported or malformed encodings.
+    pub skipped: usize,
+}
+/// Type parameters and direct edges. Generic argument lists are consumed but not inferred.
+#[derive(Debug, Serialize)]
+pub struct ClassHeader {
+    /// Names in declaration order.
+    pub parameters: Vec<String>,
+    /// Direct superclass.
+    pub superclass: Option<String>,
+    /// Mixed-in type if present.
+    pub mixin: Option<String>,
+    /// Direct implemented classes.
+    pub interfaces: Vec<String>,
+}
+type HeaderIds = (Vec<usize>, Option<usize>, Option<usize>, Vec<usize>);
+impl Reader<'_> {
+    fn byte(&mut self) -> InspectResult<u8> {
+        let (&v, rest) = self.0.split_first().ok_or_else(bad)?;
+        self.0 = rest;
+        Ok(v)
+    }
+    fn optional_type(&mut self, depth: u8, budget: &mut usize) -> InspectResult<Option<usize>> {
+        match self.byte()? {
+            0 => Ok(None),
+            1 => self.type_ref(depth, budget),
+            _ => Err(bad()),
+        }
+    }
+    fn type_ref(&mut self, depth: u8, budget: &mut usize) -> InspectResult<Option<usize>> {
+        if depth > 32 || *budget == 0 {
+            return Err(InspectError::Limit);
+        }
+        *budget -= 1;
+        let tag = self.byte()?;
+        match tag {
+            90..=92 => Ok(None),
+            95 => {
+                self.byte()?;
+                self.uint()?;
+                self.optional_type(depth + 1, budget)?;
+                Ok(None)
+            }
+            87 | 93 | 96 => {
+                self.byte()?;
+                let id = self.uint()?;
+                if tag != 96 {
+                    for _ in 0..self.count()? {
+                        self.type_ref(depth + 1, budget)?;
+                    }
+                }
+                Ok(Some(id))
+            }
+            _ => Err(bad()),
+        }
+    }
+    fn type_header(&mut self) -> InspectResult<HeaderIds> {
+        for _ in 0..4 {
+            self.uint()?;
+        }
+        self.byte()?;
+        self.uint()?;
+        if self.uint()? != 0 {
+            return Err(bad());
+        }
+        let mut budget = 2048;
+        let mut params = vec![];
+        for _ in 0..self.count()? {
+            self.byte()?;
+            if self.uint()? != 0 {
+                return Err(bad());
+            }
+            self.byte()?;
+            params.push(self.uint()?);
+            self.type_ref(0, &mut budget)?;
+            self.optional_type(0, &mut budget)?;
+        }
+        let base = self.optional_type(0, &mut budget)?;
+        let mixin = self.optional_type(0, &mut budget)?;
+        let mut interfaces = vec![];
+        for _ in 0..self.count()? {
+            interfaces.push(self.type_ref(0, &mut budget)?.ok_or_else(bad)?);
+        }
+        Ok((params, base, mixin, interfaces))
+    }
+}
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    #[test]
+    fn generic_header() {
+        let bytes = [
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 91, 0, 1, 93, 0, 3, 1, 95, 0, 0, 0, 0, 1, 96, 0, 9,
+        ];
+        assert_eq!(
+            Reader(&bytes).type_header().unwrap(),
+            (vec![7], Some(3), None, vec![9])
+        );
+        for n in 0..bytes.len() {
+            assert!(Reader(&bytes[..n]).type_header().is_err());
+        }
     }
 }

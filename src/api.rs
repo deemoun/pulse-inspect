@@ -46,6 +46,10 @@ pub type InspectResult<T> = Result<T, InspectError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Stage {
+    /// Completed members and total batch size.
+    Batch(usize, usize),
+    /// Current export and total queue size.
+    Exporting(usize, usize),
     /// ZIP directory entries read.
     Directory(usize, usize),
     /// Member bytes expanded.
@@ -470,5 +474,45 @@ impl PulseInspect {
         let mut b = vec![];
         self.zip.by_index(i)?.take(160).read_to_end(&mut b)?;
         Ok(b)
+    }
+}
+
+impl PulseInspect {
+    /// Stream an expanded archive member to a writer in 64 KiB chunks.
+    /// A failed or cancelled operation can leave partial bytes in the writer.
+    /// Use export_queue for atomic, non-overwriting file exports.
+    pub fn copy_member(
+        &mut self,
+        path: &str,
+        mut writer: impl std::io::Write,
+        max_bytes: u64,
+    ) -> InspectResult<u64> {
+        let mut f = self.zip.by_name(path).map_err(|e| match e {
+            zip::result::ZipError::FileNotFound => InspectError::Missing(path.into()),
+            other => other.into(),
+        })?;
+        let size = f.size();
+        if size > max_bytes {
+            return Err(InspectError::Limit);
+        }
+        let mut block = [0; 65536];
+        let mut done = 0u64;
+        loop {
+            self.config.emit(Stage::Reading(done, size))?;
+            let n = f.read(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            done = done
+                .checked_add(n as u64)
+                .filter(|v| *v <= size)
+                .ok_or_else(|| InspectError::Invalid("member length".into()))?;
+            writer.write_all(&block[..n])?;
+        }
+        if done != size {
+            return Err(InspectError::Invalid("short member".into()));
+        }
+        self.config.emit(Stage::Ready)?;
+        Ok(done)
     }
 }

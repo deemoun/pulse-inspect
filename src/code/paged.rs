@@ -71,6 +71,9 @@ pub enum Backing {
     /// Experimental seekable Deflate with temporary checkpoints.
     #[cfg(feature = "indexed")]
     Indexed,
+    /// Persist Deflate checkpoints under a private cache root. Revalidate compressed input on reuse.
+    #[cfg(feature = "indexed")]
+    Persistent(std::path::PathBuf),
 }
 /// Timings and reuse for this reader.
 #[derive(Default, Debug, Serialize)]
@@ -136,7 +139,7 @@ fn backing(
     }
     let mut buf = vec![0; 262144];
     #[cfg(feature = "indexed")]
-    if matches!(strategy, Backing::Indexed)
+    if matches!(strategy, Backing::Indexed | Backing::Persistent(_))
         && entry.compression() == zip::CompressionMethod::Deflated
     {
         use indexed_deflate::{DeflateDecoder, DeflateIndexBuilder};
@@ -147,6 +150,65 @@ fn backing(
             pos: 0,
         };
         io(w.rewind())?;
+        let target = if let Backing::Persistent(dir) = &strategy {
+            use sha2::{Digest, Sha256};
+            let dir = dir.join("pulse-index-v1");
+            io(std::fs::create_dir_all(&dir))?;
+            let mut hash = Sha256::new();
+            hash.update(size.to_le_bytes());
+            hash.update(crc.to_le_bytes());
+            while w.pos < len {
+                let n = io(w.read(&mut buf))?;
+                if n == 0 {
+                    return Err(Diagnostic::Invalid);
+                }
+                hash.update(&buf[..n]);
+                if !progress(0, size) {
+                    return Err(Diagnostic::Cancelled);
+                }
+            }
+            io(w.rewind())?;
+            let key = hash
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let target = dir.join(format!("{key}.idx"));
+            if let Ok(mut file) = File::open(&target) {
+                let bytes = io(file.metadata())?.len();
+                if bytes > 32 && bytes <= (128 << 20) {
+                    let mut expected = [0; 32];
+                    io(file.read_exact(&mut expected))?;
+                    let mut hash = Sha256::new();
+                    hash.update(key.as_bytes());
+                    loop {
+                        let n = io(file.read(&mut buf))?;
+                        if n == 0 {
+                            break;
+                        }
+                        hash.update(&buf[..n]);
+                    }
+                    if hash.finalize()[..] == expected {
+                        let mut ix = Window {
+                            file,
+                            start: 32,
+                            len: bytes - 32,
+                            pos: 0,
+                        };
+                        io(ix.rewind())?;
+                        let decoder =
+                            DeflateDecoder::new(w, ix).map_err(|_| Diagnostic::Invalid)?;
+                        if !progress(size, size) {
+                            return Err(Diagnostic::Cancelled);
+                        }
+                        return Ok((Box::new(decoder), size, "indexed-cache"));
+                    }
+                }
+            }
+            Some((dir, target, key))
+        } else {
+            None
+        };
         let mut index = io(tempfile::tempfile())?;
         let mut builder = DeflateIndexBuilder::new(&mut w, &mut index, Default::default())
             .map_err(|_| Diagnostic::Invalid)?;
@@ -172,6 +234,51 @@ fn backing(
         builder.finish().map_err(|_| Diagnostic::Invalid)?;
         io(w.rewind())?;
         io(index.rewind())?;
+        if let Some((dir, target, key)) = target
+            && io(index.metadata())?.len() <= (128 << 20) - 32
+        {
+            use sha2::{Digest, Sha256};
+            let mut out = io(tempfile::NamedTempFile::new_in(&dir))?;
+            io(out.write_all(&[0; 32]))?;
+            let mut hash = Sha256::new();
+            hash.update(key.as_bytes());
+            loop {
+                let n = io(index.read(&mut buf))?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+                io(out.write_all(&buf[..n]))?;
+            }
+            io(out.rewind())?;
+            io(out.write_all(&hash.finalize()))?;
+            out.persist(&target).map_err(|_| Diagnostic::Io)?;
+            io(index.rewind())?;
+            let mut files = io(std::fs::read_dir(dir))?
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    let stem = p.file_stem()?.to_str()?;
+                    if p.extension()? != "idx"
+                        || stem.len() != 64
+                        || !stem.bytes().all(|b| b.is_ascii_hexdigit())
+                        || !e.file_type().ok()?.is_file()
+                    {
+                        return None;
+                    }
+                    let m = e.metadata().ok()?;
+                    Some((m.modified().ok()?, m.len(), p))
+                })
+                .collect::<Vec<_>>();
+            files.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            let mut used = 0u64;
+            for (_, n, p) in files {
+                used = used.saturating_add(n);
+                if used > 256 << 20 && p != target {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
         let decoder = DeflateDecoder::new(w, index).map_err(|_| Diagnostic::Invalid)?;
         return Ok((Box::new(decoder), size, "indexed"));
     }
@@ -238,9 +345,29 @@ fn backing(
         Some((f, _)) => io(f.reopen())?,
         None => io(tempfile::tempfile())?,
     };
+    // A larger compressed read window avoids the ZIP decoder's small refill loop.
+    let mut direct = if entry.compression() == zip::CompressionMethod::Deflated {
+        let mut input = Window {
+            file: window,
+            start,
+            len,
+            pos: 0,
+        };
+        io(input.rewind())?;
+        Some(flate2::bufread::DeflateDecoder::new(
+            std::io::BufReader::with_capacity(256 << 10, input),
+        ))
+    } else {
+        None
+    };
+    let mut hash = crc32fast::Hasher::new();
     let mut pos = 0;
     loop {
-        let n = entry.read(&mut buf).map_err(|_| Diagnostic::Invalid)?;
+        let n = match &mut direct {
+            Some(d) => d.read(&mut buf),
+            None => entry.read(&mut buf),
+        }
+        .map_err(|_| Diagnostic::Invalid)?;
         if n == 0 {
             break;
         }
@@ -248,12 +375,13 @@ fn backing(
         if pos > size {
             return Err(Diagnostic::Invalid);
         }
+        hash.update(&buf[..n]);
         io(file.write_all(&buf[..n]))?;
         if !progress(pos, size) {
             return Err(Diagnostic::Cancelled);
         }
     }
-    if pos != size {
+    if pos != size || hash.finalize() != crc || direct.is_some_and(|d| d.total_in() != len) {
         return Err(Diagnostic::Invalid);
     }
     if let Some((temp, target)) = cache {

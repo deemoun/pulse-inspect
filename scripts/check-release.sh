@@ -9,6 +9,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 cargo +1.89.0 check --locked
+cargo +1.92.0 check --locked --all-features
 for feature in native unity flutter react media async mmap indexed; do
     cargo +1.89.0 check --locked --no-default-features --features "$feature"
 done

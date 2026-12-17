@@ -20,9 +20,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!old.files.diff(&flutter.files).changed.is_empty());
     let mut debug = read("debug")?;
     assert!(debug.flutter(false)?.modes.contains("debug (kernel)"));
-    let analysis = pulse_inspect::kernel::Kernel::analyze(
+    let types = pulse_inspect::kernel::Kernel::types(
         &debug.read("assets/flutter_assets/kernel_blob.bin")?,
     )?;
+    println!(
+        "{} class headers, {} skipped, {} generic, {} implementing interfaces",
+        types.classes.len(),
+        types.skipped,
+        types
+            .classes
+            .values()
+            .filter(|x| !x.parameters.is_empty())
+            .count(),
+        types
+            .classes
+            .values()
+            .filter(|x| !x.interfaces.is_empty())
+            .count()
+    );
+    assert!(types.classes.len() > 1000);
+    let mut parts = debug.dart_components("assets/flutter_assets/kernel_blob.bin")?;
+    let analysis = parts.remove(0).analysis.ok_or("unknown component")?;
+    assert!(!analysis.widget_tree().is_empty());
+    assert!(!analysis.package_edges().is_empty());
     println!(
         "{} superclass links, {} widgets, {} imports/exports",
         analysis.parents.len(),
@@ -61,7 +81,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (439, 439, 439)
     );
     assert!(m.obj()?.contains("f "));
-    assert!(m.glb()?.starts_with(b"glTF"));
+    let glb = m.glb_with_material(Some([1.; 4]), None)?;
+    let len = u32::from_le_bytes(glb[12..16].try_into()?) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + len])?;
+    let attributes = &doc["meshes"][0]["primitives"][0]["attributes"];
+    assert_eq!(attributes["NORMAL"], 2);
+    assert_eq!(attributes["TEXCOORD_0"], 3);
+    assert_eq!(session.unity_target(path, 0, 10103)?, path);
+    let shader = session.shader_info(path, 17)?;
+    assert!(shader["bytes"].as_u64().unwrap() > 0);
     assert!(
         session
             .asset_links(path, 10100)?

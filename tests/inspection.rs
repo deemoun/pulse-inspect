@@ -1011,6 +1011,15 @@ fn async_inspection() {
         .unwrap()
         .block_on(async {
             let apk = PulseInspect::builder().open_async(f.path()).await.unwrap();
+            let apk = apk
+                .stream_async(vec!["missing".into()], |i, path, result| {
+                    assert_eq!(i, 0);
+                    assert_eq!(path, "missing");
+                    assert!(result.is_err());
+                    true
+                })
+                .await
+                .unwrap();
             let (_, b) = apk
                 .run_async(|a| a.read("AndroidManifest.xml"))
                 .await
@@ -1145,7 +1154,7 @@ fn type_tree_truncation() {
 #[cfg(feature = "flutter")]
 #[test]
 fn kernel_index_variants() {
-    for rev in [54u32, 60, 69, 74] {
+    for rev in [54u32, 60, 69, 74, 75, 77, 82] {
         let mut b = vec![0u8; 128];
         b[..4].copy_from_slice(&0x90abcdefu32.to_be_bytes());
         b[4..8].copy_from_slice(&rev.to_be_bytes());
@@ -1167,6 +1176,10 @@ fn kernel_index_variants() {
         }
         let r = pulse_inspect::kernel::Kernel::analyze(&b).unwrap();
         assert_eq!(r.kernel.libraries["a:b"], 18);
+        let parts = pulse_inspect::kernel::Kernel::components(&b.repeat(2)).unwrap();
+        assert_eq!(parts[1].offset, 128);
+        assert!(parts[0].analysis.is_some());
+        assert!(pulse_inspect::kernel::Kernel::components(&[0; 12]).is_err());
         for end in 0..b.len() {
             assert!(pulse_inspect::kernel::Kernel::parse(&b[..end]).is_err())
         }
@@ -1202,4 +1215,85 @@ fn legacy_24_image_section() {
     let doc = s.open("global-metadata.dat").unwrap();
     assert_eq!(doc.items[3].name, "C");
     assert_eq!(doc.assemblies()[&1], [2]);
+}
+
+#[test]
+fn workspace_unicode_long_path_and_exports() {
+    use pulse_inspect::{InspectError, PulseInspect, desktop::Key};
+    let dir = tempfile::tempdir().unwrap();
+    let mut folder = dir.path().to_owned();
+    for _ in 0..12 {
+        folder.push("Данные Flutter 和 Android");
+    }
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("Мой файл.apk");
+    let member = "assets/flutter_assets/русский.arb";
+    let raw = br#"{"@title":{},"main":{"a/b":"Hi"},"routes":["/a",{"name":"/b"}]}"#;
+    std::fs::write(
+        &file,
+        archive(&[("AndroidManifest.xml", &manifest()), (member, raw)]),
+    )
+    .unwrap();
+    let mut app = PulseInspect::open(&file).unwrap();
+    assert_eq!(
+        app.summary().data.values().map(|v| v.files).sum::<usize>(),
+        2
+    );
+    assert_eq!(app.capabilities()["flutter"].candidates, 1);
+    let key = Key::File {
+        path: member.into(),
+    };
+    assert_eq!(key.breadcrumbs().len(), 4);
+    let mark = app.bookmark(key.clone()).unwrap();
+    assert_eq!(app.restore(&mark).unwrap(), Some(key));
+    assert_eq!(app.global_search("русский", 1).unwrap().hits.len(), 1);
+    #[cfg(feature = "flutter")]
+    {
+        assert_eq!(app.translations(member).unwrap()["/main/a~1b"], "Hi");
+        assert_eq!(app.declared_routes(member).unwrap().len(), 2);
+    }
+    let out = folder.join("экспорт");
+    app.export_queue(&[member], &out).unwrap();
+    assert_eq!(std::fs::read(out.join("000000.bin")).unwrap(), raw);
+    assert!(app.export_queue(&[member], &out).is_err());
+    assert!(matches!(
+        app.stream_documents(&[member], |_, _, _| false),
+        Err(InspectError::Cancelled)
+    ));
+}
+
+#[test]
+fn bounded_copy_cancels_without_publishing_partial_output() {
+    use pulse_inspect::{InspectError, PulseInspect, Stage, deep::Control};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.apk");
+    let data = vec![42; 150000];
+    let member = "assets/big";
+    std::fs::write(
+        &path,
+        archive(&[("AndroidManifest.xml", &manifest()), (member, &data)]),
+    )
+    .unwrap();
+    let control = Control::default();
+    let mut app = PulseInspect::builder()
+        .cancellation(control.clone())
+        .progress(move |stage| {
+            if matches!(stage, Stage::Reading(65536, 150000)) {
+                control.cancel()
+            }
+        })
+        .open(&path)
+        .unwrap();
+    let mut bytes = vec![];
+    assert!(matches!(
+        app.copy_member(member, &mut bytes, 10),
+        Err(InspectError::Limit)
+    ));
+    assert!(bytes.is_empty());
+    let out = dir.path().join("out");
+    assert!(matches!(
+        app.export_queue(&[member], &out),
+        Err(InspectError::Cancelled)
+    ));
+    assert_eq!(std::fs::read_dir(out).unwrap().count(), 0);
 }

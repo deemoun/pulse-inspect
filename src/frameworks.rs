@@ -319,3 +319,76 @@ impl PulseInspect {
         Ok(refs)
     }
 }
+
+#[cfg(feature = "flutter")]
+impl PulseInspect {
+    /// Parse all debug Kernel components in a selected archive member.
+    pub fn dart_components(&mut self, path: &str) -> InspectResult<Vec<crate::kernel::Component>> {
+        self.config.emit(crate::Stage::Parsing)?;
+        let parts = crate::kernel::Kernel::components(&self.read(path)?)?;
+        self.config.emit(crate::Stage::Ready)?;
+        Ok(parts)
+    }
+    /// Read string leaves in a JSON or ARB resource, with escaped JSON Pointer keys.
+    /// ARB metadata is omitted. This does not infer strings from compiled code.
+    pub fn translations(&mut self, path: &str) -> InspectResult<BTreeMap<String, String>> {
+        let json = self.resource_json(path)?;
+        let mut out = BTreeMap::new();
+        let mut todo = vec![(String::new(), &json)];
+        let mut used = 0usize;
+        while let Some((prefix, v)) = todo.pop() {
+            if out.len() > 65536 || todo.len() > 65536 || used > 16 << 20 {
+                return Err(InspectError::Limit);
+            }
+            match v {
+                serde_json::Value::String(s) => {
+                    out.insert(prefix, s.clone());
+                }
+                serde_json::Value::Object(map) => {
+                    for (key, value) in map {
+                        if key.starts_with('@') && path.ends_with(".arb") {
+                            continue;
+                        }
+                        used = used.saturating_add(prefix.len() + key.len() + 1);
+                        if used > 16 << 20 || todo.len() >= 65536 {
+                            return Err(InspectError::Limit);
+                        }
+                        todo.push((
+                            format!("{prefix}/{}", key.replace('~', "~0").replace('/', "~1")),
+                            value,
+                        ))
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(out)
+    }
+    fn resource_json(&mut self, path: &str) -> InspectResult<serde_json::Value> {
+        if self
+            .entries()
+            .iter()
+            .any(|e| e.path == path && e.unpacked > 8 << 20)
+        {
+            return Err(InspectError::Limit);
+        }
+        serde_json::from_slice(&self.read(path)?).map_err(|e| InspectError::Invalid(e.to_string()))
+    }
+    /// Explicit route names in a JSON routes object or a list of strings and named objects.
+    pub fn declared_routes(&mut self, path: &str) -> InspectResult<BTreeSet<String>> {
+        let json = self.resource_json(path)?;
+        let mut names = BTreeSet::new();
+        match &json["routes"] {
+            serde_json::Value::Array(routes) => {
+                for route in routes {
+                    if let Some(name) = route.as_str().or_else(|| route["name"].as_str()) {
+                        names.insert(name.to_owned());
+                    }
+                }
+            }
+            serde_json::Value::Object(map) => names.extend(map.keys().cloned()),
+            _ => return Err(InspectError::Invalid("no route table".into())),
+        }
+        Ok(names)
+    }
+}

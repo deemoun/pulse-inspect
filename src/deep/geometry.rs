@@ -57,7 +57,8 @@ pub struct Model {
     /// Four bone indices per vertex.
     pub joints: Vec<[usize; 4]>,
 }
-fn mesh(b: &[u8]) -> Result<Model> {
+type Channels = (Model, Vec<[f32; 4]>);
+fn mesh(b: &[u8], with_color: bool) -> Result<Channels> {
     let mut p = 0;
     string(b, &mut p)?;
     let parts = word(b, p)?;
@@ -185,12 +186,23 @@ fn mesh(b: &[u8]) -> Result<Model> {
     let mut indices = Vec::with_capacity(count);
     let mut weights = vec![];
     let mut joints = vec![];
-    if let (Some(&[ws, wo, 0, 4]), Some(&[js, jo, jf @ (6 | 8 | 10), 4])) =
+    if let (Some(&[ws, wo, wf @ (0 | 2 | 4), 4]), Some(&[js, jo, jf @ (6 | 8 | 10), 4])) =
         (attrs.get(12), attrs.get(13))
     {
         for i in 0..n {
             let wp = starts[ws as usize] + i * strides[ws as usize] + wo as usize;
-            weights.push(vector::<4>(data, wp)?);
+            let values = match wf {
+                2 => std::array::from_fn(|j| data[wp + j] as f32 / 255.),
+                4 => {
+                    let mut w = [0.; 4];
+                    for (j, v) in w.iter_mut().enumerate() {
+                        *v = short(data, wp + 2 * j)? as f32 / 65535.
+                    }
+                    w
+                }
+                _ => vector::<4>(data, wp)?,
+            };
+            weights.push(values);
             let jp = starts[js as usize] + i * strides[js as usize] + jo as usize;
             let mut ids = [0; 4];
             for (j, v) in ids.iter_mut().enumerate() {
@@ -223,18 +235,32 @@ fn mesh(b: &[u8]) -> Result<Model> {
             indices.push(v as u32)
         }
     }
-    Ok(Model {
-        poses,
-        bones,
-        weights,
-        joints,
-        parts: spans.iter().map(|x| x.1).collect(),
-        mesh: MeshData {
-            geometry: Geometry { positions, indices },
-            normals,
-            uv,
+    let mut colors = Vec::new();
+    if with_color && let Some(&[cs, co, cf @ (0 | 2), 4]) = attrs.get(3) {
+        for i in 0..n {
+            let p = starts[cs as usize] + i * strides[cs as usize] + co as usize;
+            colors.push(if cf == 0 {
+                vector::<4>(data, p)?
+            } else {
+                std::array::from_fn(|k| data[p + k] as f32 / 255.)
+            })
+        }
+    }
+    Ok((
+        Model {
+            poses,
+            bones,
+            weights,
+            joints,
+            parts: spans.iter().map(|x| x.1).collect(),
+            mesh: MeshData {
+                geometry: Geometry { positions, indices },
+                normals,
+                uv,
+            },
         },
-    })
+        colors,
+    ))
 }
 /// Material shader and named texture slots. References use the Unity file and object IDs.
 #[derive(Debug, Serialize)]
@@ -260,7 +286,16 @@ impl Session<'_> {
             .object(id)
             .filter(|o| o.class_id() == 43)
             .ok_or("not a mesh")?;
-        mesh(f.bytes(o).ok_or("missing mesh")?)
+        Ok(mesh(f.bytes(o).ok_or("missing mesh")?, false)?.0)
+    }
+    /// Vertex colors from inline float32 or normalized byte RGBA streams.
+    pub fn vertex_colors(&self, path: &str, id: i64) -> Result<Vec<[f32; 4]>> {
+        let f = self.serialized_file(path)?;
+        let o = f
+            .object(id)
+            .filter(|o| o.class_id() == 43)
+            .ok_or("missing mesh")?;
+        Ok(mesh(f.bytes(o).ok_or("missing mesh")?, true)?.1)
     }
     /// Read material properties without loading shaders. Local texture IDs work with texture().
     pub fn material(&self, path: &str, id: i64) -> Result<Material> {
@@ -523,7 +558,7 @@ impl Session<'_> {
         };
         let r = placement.texture_rect;
         Ok(
-            json!({"name":s.name,"atlas":[s.atlas.file_id,s.atlas.path_id],"resolved_local_atlas":packed,"texture":[placement.texture.file_id,placement.texture.path_id],"rect":[r.x,r.y,r.width,r.height]}),
+            json!({"name":s.name,"atlas":[s.atlas.file_id,s.atlas.path_id],"settings":placement.settings.0,"resolved_local_atlas":packed,"texture":[placement.texture.file_id,placement.texture.path_id],"rect":[r.x,r.y,r.width,r.height]}),
         )
     }
     /// Read uncompressed quaternion tracks of modern Unity player AnimationClips.
@@ -611,6 +646,34 @@ fn clip(b: &[u8], vectors: bool) -> Result<(Value, Value)> {
         }
         extra[kind] = Value::Array(curves)
     }
+    // In supported modern layouts the optional float curves follow the vector curves.
+    if p < b.len() {
+        let n = word(b, p)?;
+        if n > 4096 {
+            return Err("float track limit".into());
+        }
+        p += 4;
+        let mut curves = vec![];
+        for _ in 0..n {
+            let count = word(b, p)?;
+            p += 4;
+            remaining = remaining.checked_sub(count).ok_or("key limit")?;
+            let mut keys = vec![];
+            for _ in 0..count {
+                keys.push(json!({"time":float(b,p)?,"value":float(b,p+4)?,"in":float(b,p+8)?,"out":float(b,p+12)?,"weighted":word(b,p+16)?,"in_weight":float(b,p+20)?,"out_weight":float(b,p+24)?}));
+                p += 28;
+            }
+            let params = [word(b, p)?, word(b, p + 4)?, word(b, p + 8)?];
+            p += 12;
+            let attribute = string(b, &mut p)?;
+            let path = string(b, &mut p)?;
+            let class = word(b, p)?;
+            let script = reference(b, p + 4)?;
+            p += 16;
+            curves.push(json!({"path":path,"attribute":attribute,"class":class,"script":script,"params":params,"keys":keys}));
+        }
+        extra["float"] = Value::Array(curves);
+    }
     Ok((rotation, extra))
 }
 #[cfg(test)]
@@ -627,6 +690,18 @@ mod tests {
             json!({"x":42,"y":2.5})
         );
         assert!(component(&b[..38], &fields).is_err());
+    }
+    #[test]
+    fn float_track() {
+        let mut b = vec![0; 28];
+        b.extend(1u32.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        b.extend(0.25f32.to_le_bytes());
+        b.extend(0.75f32.to_le_bytes());
+        b.extend([0; 20 + 12 + 8 + 16]);
+        let (_, extra) = clip(&b, true).unwrap();
+        assert_eq!(extra["float"][0]["keys"][0]["value"], 0.75);
+        assert!(clip(&b[..b.len() - 1], true).is_err());
     }
     #[test]
     fn quaternion_track() {

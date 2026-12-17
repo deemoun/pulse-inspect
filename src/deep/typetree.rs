@@ -4,6 +4,19 @@ fn label(pool: &[u8], offset: usize) -> Result<String> {
     if offset & 0x80000000 != 0 {
         let id = offset & 0x7fffffff;
         return Ok(match id {
+            55 => "Base",
+            81 => "char",
+            86 => "ColorRGBA",
+            155 => "first",
+            172 => "GameObject",
+            241 => "map",
+            263 => "MonoBehaviour",
+            543 => "pair",
+            778 => "second",
+            981 => "vector",
+            988 => "Vector2f",
+            997 => "Vector3f",
+            1006 => "Vector4f",
             117 => "double",
             789 => "short",
             800 => "SInt16",
@@ -11,7 +24,6 @@ fn label(pool: &[u8], offset: usize) -> Result<String> {
             821 => "SInt8",
             907 => "UInt16",
             921 => "UInt64",
-            981 => "vector",
             49 => "Array",
             76 => "bool",
             106 => "data",

@@ -313,8 +313,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .arg(
             Arg::new("framework")
                 .long("framework")
-                .value_parser(["flutter", "unity", "kernel"])
-                .help("Inspect Flutter with plugin candidates, Unity footprint or Dart Kernel 54/60/69/74"),
+                .value_parser([
+                    "flutter",
+                    "unity",
+                    "kernel",
+                    "types",
+                    "components",
+                    "capabilities",
+                    "summary",
+                ])
+                .help("Show framework metadata, Kernel components or archive capabilities"),
         )
         .group(clap::ArgGroup::new("view").args([
             "tree",
@@ -481,6 +489,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut apk = pulse_inspect::PulseInspect::open(args.get_one::<PathBuf>("apk").unwrap())?;
         let mut out = io::BufWriter::new(io::stdout().lock());
         match mode.as_str() {
+            "types" => serde_json::to_writer(
+                &mut out,
+                &pulse_inspect::kernel::Kernel::types(
+                    &apk.read("assets/flutter_assets/kernel_blob.bin")?,
+                )?,
+            )?,
+            "components" => serde_json::to_writer(
+                &mut out,
+                &apk.dart_components("assets/flutter_assets/kernel_blob.bin")?,
+            )?,
+            "summary" => serde_json::to_writer(&mut out, &apk.summary())?,
+            "capabilities" => serde_json::to_writer(
+                &mut out,
+                &pulse_inspect::workspace::Report::new("capabilities", apk.capabilities()),
+            )?,
             "kernel" => serde_json::to_writer(
                 &mut out,
                 &pulse_inspect::kernel::Kernel::analyze(

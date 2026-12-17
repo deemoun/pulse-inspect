@@ -57,6 +57,7 @@ pub fn inspect(path: &str, bytes: &[u8]) -> Result<Document> {
         let at = bytes.len() - b.len();
         let class = uint(&mut b)?;
         let mut label = String::new();
+        let mut fields = serde_json::Map::new();
         loop {
             let k = uint(&mut b)?;
             if k == 0 {
@@ -77,7 +78,10 @@ pub fn inspect(path: &str, bytes: &[u8]) -> Result<Document> {
             };
             match ty {
                 0 => {
-                    uint(&mut b)?;
+                    let number = uint(&mut b)?;
+                    if fields.len() < 128 {
+                        fields.insert(k.to_string(), json!(number));
+                    }
                 }
                 1 => {
                     let n = uint(&mut b)? as usize;
@@ -88,6 +92,9 @@ pub fn inspect(path: &str, bytes: &[u8]) -> Result<Document> {
                     b = &b[n..]
                 }
                 _ => {
+                    if fields.len() < 128 {
+                        fields.insert(k.to_string(), json!(word(b, 0)?));
+                    }
                     b = b.get(4..).ok_or("short property")?;
                 }
             }
@@ -102,7 +109,11 @@ pub fn inspect(path: &str, bytes: &[u8]) -> Result<Document> {
         if class == 1 {
             board = Some(at)
         }
-        d.add(kind, label, json!({"offset":at,"artboard":board}))?;
+        d.add(
+            kind,
+            label,
+            json!({"offset":at,"artboard":board,"numeric_properties":fields}),
+        )?;
     }
     Ok(d)
 }

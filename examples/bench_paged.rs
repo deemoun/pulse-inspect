@@ -10,6 +10,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use pulse_inspect::code::Backing;
     let strategy = match std::env::var("PULSE_BACKING").as_deref() {
         #[cfg(feature = "indexed")]
+        Ok(s) if s.starts_with("persist=") => Backing::Persistent(s[8..].into()),
+        #[cfg(feature = "indexed")]
         Ok("indexed") => Backing::Indexed,
         #[cfg(feature = "mmap")]
         Ok("mapped") => Backing::Mapped,

@@ -202,6 +202,31 @@ fn paged_traits_and_cache() {
         )
         .unwrap()
     };
+    #[cfg(feature = "indexed")]
+    {
+        let ix = || {
+            PagedElf::open_with(
+                &path,
+                "compressed",
+                1024,
+                Backing::Persistent(dir.path().into()),
+                |_, _| true,
+            )
+            .unwrap()
+            .metrics
+            .source
+        };
+        assert_eq!(ix(), "indexed");
+        assert_eq!(ix(), "indexed-cache");
+        let file = std::fs::read_dir(dir.path().join("pulse-index-v1"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(file, [0; 64]).unwrap();
+        assert_eq!(ix(), "indexed");
+    }
     assert_eq!(open("direct").metrics.source, "direct");
     assert_eq!(open("compressed").metrics.source, "scratch");
     assert_eq!(open("compressed").metrics.source, "cache");

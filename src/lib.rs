@@ -473,3 +473,6 @@ pub mod kernel;
 pub mod frameworks;
 
 pub mod desktop;
+
+/// Desktop orchestration, streaming, bookmarks and report envelopes.
+pub mod workspace;

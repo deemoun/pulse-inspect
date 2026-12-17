@@ -2,7 +2,7 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.8.0 is in local development under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
+Version 0.9.0 is in local development under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
 
 ## Try the CLI
 
@@ -16,11 +16,28 @@ cargo run --release --locked -- app.apk --json > report.json
 
 The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. The default JSON report contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
 
-## What's new in 0.8.0
+## What's new in 0.9.0
+
+[Changes](CHANGELOG.md) · [Migration guide](MIGRATION.md) · [Benchmarks and coverage](VALIDATION-0.9.md) · [Workspace example](examples/workspace.rs)
+
+```sh
+cargo run --release --locked -- app.apk --framework capabilities
+cargo run --release --locked -- app.apk --framework summary
+cargo run --release --locked -- debug.apk --framework components
+cargo run --release --locked -- debug.apk --framework types
+cargo run --release --locked --example workspace -- app.apk
+```
+
+- Start with `PulseInspect::open` and check `capabilities()`. Use `global_search`, `Key::breadcrumbs`, `bookmark`, `restore` and `preview` to navigate. `stream_documents` delivers partial results and `export_queue` copies selected files in bounded chunks.
+- Inspect Flutter debug types with `Kernel::types` (v60 only), group descendants with `widget_tree`, and read explicit JSON routes and translation files. The component index recognizes revisions 54, 60, 69, 74, 75, 77 and 82.
+- Explore Unity references with `unity_target`, `scene_path`, `scene_diff`, `shader_info` and `prefab_details`. Export unrotated sprite rectangles and meshes with normals, UVs and an optional PNG base color texture.
+- For large compressed libraries, choose `Backing::Persistent` with the indexed feature to reuse Deflate checkpoints on disk. The first pass still reads the entire stream.
+
+## Existing 0.8 features
 
 - **Desktop** — expand folders and documents on demand with `desktop::Key`, follow local links with `expand`, search selected documents with `search_documents`, and use `preview` for media or document rows. The [worker example](examples/desktop.rs) returns data to the UI thread. Scope saved IDs to one APK. Row ordinals can change after a rebuild. The [Index schema](src/index.schema.json) covers summary caches. `refresh_index` rebuilds stale 0.7 summaries from the current APK.
 - **Flutter** — `Kernel::analyze` adds superclass edges, imports, exports, aliases and widget discovery. Direct superclass resolution skips complex annotations and generic declarations it cannot decode. `flutter(true)` checks implemented plugin interfaces and name candidates. Use `asset_references` for resolved manifest paths and `Framework::compare` for version, plugin and file changes. AOT snapshot records include file and virtual locations. Opening a v7 Rive member returns selected artboards, animations and state machine records up to the first unsupported property.
-- **Unity** — `deep::typetree::tree` selects a serialized schema by object ID. `Session::typed_object` reads supported fields, arrays and references in formats 17–22. Stripped schemas still require a supplied layout. `hierarchy`, `prefabs`, `asset_links` and `object_diff` expose local relationships and changes. IDs can be reassigned across builds. `model` handles multiple triangle submeshes and selected fixed-width skin data. OBJ and binary glTF exports represent static meshes. GLB currently includes positions and indices only. `preview_wav` encodes up to three seconds. Use `audio` for the original supported stream and `texture` for PNG.
+- **Unity** — `deep::typetree::tree` selects a serialized schema by object ID. `Session::typed_object` reads supported fields, arrays and references in formats 17–22. Stripped schemas still require a supplied layout. `hierarchy`, `prefabs`, `asset_links` and `object_diff` expose local relationships and changes. IDs can be reassigned across builds. `model` handles multiple triangle submeshes and selected fixed-width skin data. OBJ and binary glTF exports represent static meshes. GLB now also includes available normals and UVs. `preview_wav` encodes up to three seconds. Use `audio` for the original supported stream and `texture` for PNG.
 - **Native** — `PagedElf::open` reads stored ZIP entries directly and streams compressed entries to scratch. `open_with` supports a caller-managed private cache directory. Cache entries contain expanded libraries. Keep the directory private and manage disk retention in the host. Size and CRC detect accidental changes. Use `first_window` and `preview_window` with a previously verified APK identity for early rendering. Partial reads cannot verify a full payload checksum. `cached_page`, `set_row_budget`, `prefetch` and `metrics` support scrolling.
 - **Optional readers** — feature `mmap` expands compressed input into a bounded anonymous mapping. Feature `indexed` builds temporary Deflate checkpoints. Both are opt-in. See the [benchmark tables and limitations](VALIDATION-0.8.md) before choosing a strategy.
 
@@ -63,7 +80,7 @@ pulse-inspect app.apk --framework unity
 cargo run --example lazy --no-default-features -- app.apk
 ```
 
-**Flutter** — `flutter(true)` includes DEX plugin name candidates. Pass `false` to skip DEX. The report includes engine evidence, build hints, snapshot headers and package assets. `kernel::Kernel::parse` indexes single-component debug Kernel v54, v60, v69 and v74, including declarations, library dependencies, partial reads and package groups. Synthetic properties are field candidates. This reader cannot recover Dart source from release AOT. `localization_diff` compares flat string resources, `rive_header` reads version, ID and property keys, and `lottie_frame` renders a small asset-free animation to RGBA.
+**Flutter** — `flutter(true)` includes DEX plugin name candidates. Pass `false` to skip DEX. The report includes engine evidence, build hints, snapshot headers and package assets. `kernel::Kernel::parse` indexes single-component debug Kernel v54, v60, v69, v74, v75, v77 and v82, including declarations, library dependencies, partial reads and package groups. Synthetic properties are field candidates. This reader cannot recover Dart source from release AOT. `localization_diff` compares flat string resources, `rive_header` reads version, ID and property keys, and `lottie_frame` renders a small asset-free animation to RGBA.
 
 **Unity** — `unity()` groups engines, assemblies, metadata and assets. Use `Document::assemblies` with `namespaces` for managed code. The existing IL2CPP layouts cover selected 24, 27, 29, 31 and 108 records. Check record widths before assuming support for another variant. `Session` adds `transform`, `behaviour` with caller-supplied aligned fields, `sprite` with local atlas lookup, `mesh_data` for inline float32 positions, normals and UV0, `material_properties`, `rotation_tracks` for uncompressed modern quaternion curves, and `waveform` for up to three seconds of supported audio. Texture previews include selected ASTC, ETC and BC formats. External sprite atlases are limited to sibling files. Animation supports uncompressed quaternion, Euler, position and scale curves in selected modern clips.
 

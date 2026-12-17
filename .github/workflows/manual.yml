@@ -20,3 +20,29 @@ jobs:
       - run: cargo +stable build --release --locked --bin pulse-inspect
       - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
       - run: cargo +stable package --locked
+      - name: Verify installation from the packaged source
+        shell: bash
+        run: |
+          set -eu
+          cargo +stable install --locked --path target/package/pulse-inspect-0.9.0 --root "$RUNNER_TEMP/pulse"
+          "$RUNNER_TEMP/pulse/bin/pulse-inspect" --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pulse-inspect-${{ matrix.os }}
+          path: |
+            target/release/pulse-inspect
+            target/release/pulse-inspect.exe
+          if-no-files-found: error
+  compatibility:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - run: cargo +1.89.0 check --features async,mmap,indexed --locked
+      - run: rustup toolchain install 1.92.0 --profile minimal
+      - run: cargo +1.92.0 check --all-features --locked
+      - run: cargo fetch --locked
+      - run: python3 scripts/features.py
+      - run: cargo doc --locked --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
