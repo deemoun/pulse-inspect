@@ -7,7 +7,7 @@ publish=false
 cargo-fuzz=true
 [dependencies]
 libfuzzer-sys="0.4"
-pulse-inspect={path="..",default-features=false,features=["flutter"]}
+pulse-inspect={path="..",default-features=false,features=["flutter","unity","native"]}
 [[bin]]
 name="headers"
 path="fuzz_targets/headers.rs"
@@ -15,3 +15,9 @@ test=false
 doc=false
 bench=false
 [workspace]
+[[bin]]
+name="unity_elf"
+path="fuzz_targets/unity_elf.rs"
+test=false
+doc=false
+bench=false

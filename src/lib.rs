@@ -471,3 +471,5 @@ pub mod kernel;
 
 #[cfg(any(feature = "unity", feature = "flutter"))]
 pub mod frameworks;
+
+pub mod desktop;

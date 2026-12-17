@@ -7,7 +7,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let name = args.next().ok_or("member")?;
     let mode = args.next().ok_or("mode")?;
     let start = Instant::now();
-    let mut elf = PagedElf::open(path, &name, 192 << 20, |_, _| true)?;
+    use pulse_inspect::code::Backing;
+    let strategy = match std::env::var("PULSE_BACKING").as_deref() {
+        #[cfg(feature = "indexed")]
+        Ok("indexed") => Backing::Indexed,
+        #[cfg(feature = "mmap")]
+        Ok("mapped") => Backing::Mapped,
+        Ok(dir) => Backing::Cache(dir.into()),
+        _ => Backing::Auto,
+    };
+    let mut elf = PagedElf::open_with(path, &name, 192 << 20, strategy, |_, _| true)?;
     let load = start.elapsed().as_secs_f64() * 1000.;
     if args.next().is_some() {
         return Ok(());

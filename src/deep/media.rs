@@ -147,34 +147,44 @@ fn audio(b: Vec<u8>) -> Result<Preview> {
 impl Session<'_> {
     /// Preview an archive member without a GUI or playback device.
     pub fn preview(&self, path: &str) -> Result<Preview> {
-        let lower = path.to_ascii_lowercase();
-        let ext = lower.rsplit('.').next().unwrap_or("");
-        if matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif") {
-            return self.thumbnail(path).map(Preview::Png);
+        preview_member(path, self.payload(path)?.into_owned())
+    }
+}
+#[cfg(feature = "media")]
+pub(crate) fn preview_member(path: &str, b: Vec<u8>) -> Result<Preview> {
+    let lower = path.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    if matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        return thumbnail_bytes(&b).map(Preview::Png);
+    }
+
+    match ext {
+        "xml" if b.starts_with(&[3, 0, 8, 0]) => binary_xml(
+            &b,
+            &apkscope::Limits::NONE
+                .with_xml_depth(128)
+                .with_xml_nodes(200000)
+                .with_string_bytes(1 << 20)
+                .with_notes(32),
+        )
+        .map(Preview::Text),
+        "ttf" | "otf" => font(&b).map(Preview::Png),
+        "svg" if b.len() <= 2 << 20 => svg(&b).map(Preview::Png),
+        "wav" | "mp3" | "ogg" | "flac" => audio(b),
+        "json" | "arb" if b.len() <= 2 << 20 => {
+            let value: Value = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+            Ok(Preview::Text(
+                serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
+            ))
         }
-        let b = self.payload(path)?;
-        match ext {
-            "xml" if b.starts_with(&[3, 0, 8, 0]) => {
-                binary_xml(&b, &self.inv.limits).map(Preview::Text)
+        _ if b.len() <= 2 << 20 && !b.contains(&0) && utf(&b).is_ok() => {
+            let s = utf(&b)?;
+            if ext == "xml" {
+                roxmltree::Document::parse(s).map_err(|e| e.to_string())?;
             }
-            "ttf" | "otf" => font(&b).map(Preview::Png),
-            "svg" if b.len() <= 2 << 20 => svg(&b).map(Preview::Png),
-            "wav" | "mp3" | "ogg" | "flac" => audio(b.into_owned()),
-            "json" | "arb" if b.len() <= 2 << 20 => {
-                let value: Value = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
-                Ok(Preview::Text(
-                    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
-                ))
-            }
-            _ if b.len() <= 2 << 20 && !b.contains(&0) && utf(&b).is_ok() => {
-                let s = utf(&b)?;
-                if ext == "xml" {
-                    roxmltree::Document::parse(s).map_err(|e| e.to_string())?;
-                }
-                Ok(Preview::Text(s.into()))
-            }
-            _ => Ok(Preview::Hex(b[..b.len().min(4096)].to_vec())),
+            Ok(Preview::Text(s.into()))
         }
+        _ => Ok(Preview::Hex(b[..b.len().min(4096)].to_vec())),
     }
 }
 #[cfg(all(feature = "media", feature = "unity"))]
@@ -197,5 +207,39 @@ impl Session<'_> {
             .chunks(samples.len().div_ceil(channels).div_ceil(bins) * channels)
             .map(|part| [*part.iter().min().unwrap(), *part.iter().max().unwrap()])
             .collect())
+    }
+}
+#[cfg(all(feature = "media", feature = "unity"))]
+impl Session<'_> {
+    /// Encode the decoded preview (up to three seconds) as PCM WAV.
+    pub fn preview_wav(&self, path: &str, id: i64) -> Result<Vec<u8>> {
+        let Preview::Audio {
+            samples,
+            channels,
+            rate,
+        } = audio(self.audio(path, id)?)?
+        else {
+            return Err("unsupported audio".into());
+        };
+        if channels == 0 || channels > 32 || rate > 768000 {
+            return Err("invalid audio format".into());
+        }
+        let bytes = samples.len() as u32 * 2;
+        let mut out = b"RIFF".to_vec();
+        out.extend((36 + bytes).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(16u32.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend((channels as u16).to_le_bytes());
+        out.extend(rate.to_le_bytes());
+        out.extend((rate * channels as u32 * 2).to_le_bytes());
+        out.extend((channels as u16 * 2).to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(b"data");
+        out.extend(bytes.to_le_bytes());
+        for v in samples {
+            out.extend(v.to_le_bytes())
+        }
+        Ok(out)
     }
 }

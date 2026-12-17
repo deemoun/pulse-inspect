@@ -5,7 +5,7 @@ mod paged;
 pub use decode::{Instruction, Token, TokenKind, decode};
 use goblin::elf::{Elf, header::*, program_header::PT_LOAD, section_header::SHT_NOBITS, sym::*};
 pub use navigation::{Location, Navigation, PageJob};
-pub use paged::{PagedElf, Section, symbol_help};
+pub use paged::{Backing, Metrics, PagedElf, Section, WindowHint, symbol_help};
 use serde::Serialize;
 use std::{
     collections::VecDeque,

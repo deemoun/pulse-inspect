@@ -171,3 +171,49 @@ fn byte_selection_and_help() {
     assert!(symbol_help("free@LIBC").is_some());
     assert!(lib.source_line(4216).unwrap().is_none());
 }
+
+#[test]
+fn paged_traits_and_cache() {
+    fn compatible<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    compatible::<PagedElf>();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.apk");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    use std::io::Write;
+    for (name, method) in [
+        ("direct", zip::CompressionMethod::Stored),
+        ("compressed", zip::CompressionMethod::Deflated),
+    ] {
+        zip.start_file(
+            name,
+            zip::write::SimpleFileOptions::default().compression_method(method),
+        )
+        .unwrap();
+        zip.write_all(&elf()).unwrap();
+    }
+    zip.finish().unwrap();
+    let open = |name| {
+        PagedElf::open_with(
+            &path,
+            name,
+            1024,
+            Backing::Cache(dir.path().join("cache")),
+            |_, _| true,
+        )
+        .unwrap()
+    };
+    assert_eq!(open("direct").metrics.source, "direct");
+    assert_eq!(open("compressed").metrics.source, "scratch");
+    assert_eq!(open("compressed").metrics.source, "cache");
+    let item = std::fs::read_dir(dir.path().join("cache"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    std::fs::write(item.path(), [0; 200]).unwrap();
+    assert_eq!(open("compressed").metrics.source, "scratch");
+    assert!(matches!(
+        PagedElf::open(&path, "compressed", 1024, |_, _| false),
+        Err(Diagnostic::Cancelled)
+    ));
+}

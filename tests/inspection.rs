@@ -1080,3 +1080,126 @@ fn facade_rejects_ambiguous_paths() {
         Err(pulse_inspect::InspectError::Invalid(_))
     ));
 }
+
+#[test]
+fn desktop_contract() {
+    use pulse_inspect::{PulseInspect, desktop::*};
+    let file = facade_fixture();
+    let mut apk = PulseInspect::open(file.path()).unwrap();
+    let root = Key::Folder {
+        path: String::new(),
+    };
+    let nodes = apk.expand(&root, 0, 10).unwrap();
+    assert_eq!(nodes.len(), 2);
+    let hit = apk
+        .search_documents(&["missing", "AndroidManifest.xml"], "text", 8)
+        .unwrap();
+    assert_eq!(hit.hits.len(), 1);
+    assert_eq!(hit.issues.len(), 1);
+    let id = &hit.hits[0].key;
+    assert_eq!(
+        &serde_json::from_str::<Key>(&serde_json::to_string(id).unwrap()).unwrap(),
+        id
+    );
+    let mut index = apk.index(&["AndroidManifest.xml"], None).unwrap();
+    index.parser = "0.7.0-true-true".into();
+    let updated = apk
+        .refresh_index(&serde_json::to_vec(&index).unwrap())
+        .unwrap();
+    assert_eq!(updated.reused, 0);
+    assert_ne!(index.parser, updated.parser);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(INDEX_SCHEMA).unwrap()["properties"]["schema"]["const"],
+        updated.schema
+    );
+}
+#[test]
+#[cfg(feature = "unity")]
+fn type_tree_truncation() {
+    let mut b = vec![0u8; 20];
+    b[11] = 17;
+    b.extend(b"2020.1.0f1\0");
+    b.extend(9i32.to_le_bytes());
+    b.push(1);
+    b.extend(1i32.to_le_bytes());
+    b.extend([0; 23]);
+    b.extend(1i32.to_le_bytes());
+    b.extend(6i32.to_le_bytes());
+    let mut node = [0u8; 24];
+    node[8] = 4;
+    node[12] = 4;
+    b.extend(node);
+    b.extend(b"int\0a\0");
+    b.extend(1i32.to_le_bytes());
+    b.resize(b.len().next_multiple_of(4), 0);
+    b.extend(7i64.to_le_bytes());
+    b.extend([0; 12]);
+    for n in 0..b.len() {
+        assert!(pulse_inspect::deep::typetree::tree(&b[..n], 7).is_err())
+    }
+    let nodes = pulse_inspect::deep::typetree::tree(&b, 7).unwrap();
+    assert_eq!(nodes[0].name, "a");
+    assert_eq!(nodes[0].ty, "int");
+}
+
+#[cfg(feature = "flutter")]
+#[test]
+fn kernel_index_variants() {
+    for rev in [54u32, 60, 69, 74] {
+        let mut b = vec![0u8; 128];
+        b[..4].copy_from_slice(&0x90abcdefu32.to_be_bytes());
+        b[4..8].copy_from_slice(&rev.to_be_bytes());
+        // Single library, no classes or procedures, one canonical URI.
+        b[19..22].copy_from_slice(&[2, 13, 1]);
+        b[50..53].copy_from_slice(&[1, 0, 0]);
+        b[54..59].copy_from_slice(&[1, 3, b'a', b':', b'b']);
+        let index = 112;
+        let base = index - if rev >= 69 { 40 } else { 32 };
+        for (at, val) in [
+            (base + if rev >= 69 { 12 } else { 4 }, 50u32),
+            (base + if rev >= 69 { 24 } else { 16 }, 54),
+            (index, 18),
+            (index + 4, 50),
+            (120, 1),
+            (124, 128),
+        ] {
+            b[at..at + 4].copy_from_slice(&val.to_be_bytes())
+        }
+        let r = pulse_inspect::kernel::Kernel::analyze(&b).unwrap();
+        assert_eq!(r.kernel.libraries["a:b"], 18);
+        for end in 0..b.len() {
+            assert!(pulse_inspect::kernel::Kernel::parse(&b[..end]).is_err())
+        }
+    }
+}
+#[test]
+fn legacy_24_image_section() {
+    let mut b = vec![0; 600];
+    for (pos, x) in [
+        (0, 0xfab11bafu32),
+        (4, 24),
+        (8, 272),
+        (24, 272),
+        (28, 6),
+        (48, 300),
+        (52, 52),
+        (160, 360),
+        (164, 100),
+        (176, 460),
+        (180, 40),
+        (300, 4),
+        (360, 2),
+        (472, 1),
+    ] {
+        b[pos..pos + 4].copy_from_slice(&x.to_le_bytes())
+    }
+    b[272..278].copy_from_slice(b"A\0B\0C\0");
+    let data = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("global-metadata.dat", &b),
+    ]);
+    let s = pulse_inspect::deep::Session::new(&data, Default::default()).unwrap();
+    let doc = s.open("global-metadata.dat").unwrap();
+    assert_eq!(doc.items[3].name, "C");
+    assert_eq!(doc.assemblies()[&1], [2]);
+}

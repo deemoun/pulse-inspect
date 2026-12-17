@@ -105,7 +105,7 @@ impl PulseInspect {
                 {
                     for c in dex.classes() {
                         if let Ok(d) = c.descriptor()
-                            && d.raw().ends_with(b"Plugin;")
+                            && (d.raw().ends_with(b"Plugin;") || c.interfaces().is_ok_and(|list|list.iter().take(128).any(|id|dex.type_descriptor(id).is_ok_and(|name|name.raw()==b"Lio/flutter/embedding/engine/plugins/FlutterPlugin;"))))
                         {
                             let set = r.plugins.entry(p.clone()).or_default();
                             if set.len() >= 4096 {
@@ -249,4 +249,73 @@ pub fn lottie_frame(json: &str, frame: f32) -> InspectResult<rasterlottie::Raste
     Renderer::default()
         .render_frame(&a, frame, RenderConfig::default())
         .map_err(|e| InspectError::Invalid(e.to_string()))
+}
+impl Framework {
+    /// Group version, plugin and file changes from two builds of the same framework.
+    pub fn compare(&self, next: &Self) -> serde_json::Value {
+        let removed = self
+            .versions
+            .iter()
+            .filter(|v| !next.versions.contains(v))
+            .collect::<Vec<_>>();
+        let added = next
+            .versions
+            .iter()
+            .filter(|v| !self.versions.contains(v))
+            .collect::<Vec<_>>();
+        let old = self.plugins.values().flatten().collect::<BTreeSet<_>>();
+        let new = next.plugins.values().flatten().collect::<BTreeSet<_>>();
+        serde_json::json!({"files":self.files.diff(&next.files),"versions_added":added,"versions_removed":removed,"plugins_added":new.difference(&old).collect::<Vec<_>>(),"plugins_removed":old.difference(&new).collect::<Vec<_>>()})
+    }
+}
+#[cfg(feature = "flutter")]
+impl PulseInspect {
+    /// Find packaged asset links in binary, font and JSON manifests or JSON declarations.
+    pub fn asset_references(&mut self, path: &str) -> InspectResult<BTreeSet<String>> {
+        if path.ends_with("AssetManifest.bin")
+            || path.ends_with("AssetManifest.json")
+            || path.ends_with("FontManifest.json")
+        {
+            let d = self.document(path)?;
+            return Ok(d
+                .items
+                .iter()
+                .flat_map(|r| r.links.iter())
+                .filter(|p| self.entries().binary_search_by(|e| e.path.cmp(p)).is_ok())
+                .cloned()
+                .collect());
+        }
+        let b = self.read(path)?;
+        if b.len() > 8 << 20 {
+            return Err(InspectError::Limit);
+        }
+        let v: serde_json::Value =
+            serde_json::from_slice(&b).map_err(|e| InspectError::Invalid(e.to_string()))?;
+        let mut pending = vec![&v];
+        let mut refs = BTreeSet::new();
+        let mut resolve = |s: &str| {
+            let key = format!("assets/flutter_assets/{s}");
+            if self
+                .entries()
+                .binary_search_by(|e| e.path.cmp(&key))
+                .is_ok()
+            {
+                refs.insert(key);
+            }
+        };
+        while let Some(value) = pending.pop() {
+            match value {
+                serde_json::Value::String(s) => resolve(s),
+                serde_json::Value::Array(a) => pending.extend(a),
+                serde_json::Value::Object(o) => {
+                    for (k, v) in o {
+                        resolve(k);
+                        pending.push(v)
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(refs)
+    }
 }

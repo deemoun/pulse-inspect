@@ -37,6 +37,9 @@ pub(super) fn metadata<'a>(
     }
     // v108 uses variable-width indices. Accept only layouts whose section
     // byte lengths, element counts and index widths agree with this reader.
+    // Legacy v24.1 has the extra RGCTX section before images, two extra
+    // RGCTX words per type and five extra words per method.
+    let legacy = version == 24 && word(b, 8)? == 272;
     let compact = version == 108;
     let stride = if compact { 12 } else { 8 };
     let section = |i: usize, width: usize| -> Result<&[u8]> {
@@ -51,14 +54,21 @@ pub(super) fn metadata<'a>(
     let strings = slice(b, word(b, p)?, word(b, p + 4)?)?;
     let type_stride = match version {
         108 => 72,
+        24 if legacy => 100,
         24 => 92,
         _ => 88,
     };
     let image_stride = if compact { 54 } else { 40 };
     let types = section(19, type_stride)?;
-    let method_stride = if version == 31 { 36 } else { 32 };
+    let method_stride = if legacy {
+        52
+    } else if version == 31 {
+        36
+    } else {
+        32
+    };
     let methods = section(5, method_stride)?;
-    let images = section(if compact { 21 } else { 20 }, image_stride)?;
+    let images = section(if compact || legacy { 21 } else { 20 }, image_stride)?;
     let num_types = types.len() / type_stride;
     if num_types == 0 || images.is_empty() {
         return Err("empty IL2CPP type or image table".into());
@@ -230,6 +240,7 @@ impl Session<'_> {
         let (stride, record, first, count) = match word(b, 4)? {
             108 => (12, 72, 26, 52),
             27 | 29 | 31 => (8, 88, 32, 68),
+            24 if word(b, 8)? == 272 => (8, 100, 44, 80),
             24 => (8, 92, 36, 72),
             _ => return Err("unsupported field layout".into()),
         };

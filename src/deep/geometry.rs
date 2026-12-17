@@ -41,28 +41,76 @@ fn float(b: &[u8], p: usize) -> Result<f32> {
         Err("nonfinite float".into())
     }
 }
-fn mesh(b: &[u8]) -> Result<MeshData> {
+/// Inline mesh and skin channels.
+#[derive(Debug, Serialize)]
+pub struct Model {
+    /// Static geometry and UV coordinates.
+    pub mesh: MeshData,
+    /// Triangle index counts in serialized submesh order.
+    pub parts: Vec<usize>,
+    /// Object-space bind matrices.
+    pub poses: Vec<[f32; 16]>,
+    /// Bone name hashes in file order.
+    pub bones: Vec<usize>,
+    /// Per-vertex influences.
+    pub weights: Vec<[f32; 4]>,
+    /// Four bone indices per vertex.
+    pub joints: Vec<[usize; 4]>,
+}
+fn mesh(b: &[u8]) -> Result<Model> {
     let mut p = 0;
     string(b, &mut p)?;
     let parts = word(b, p)?;
     p += 4;
-    if parts != 1 || word(b, p)? != 0 || word(b, p + 8)? != 0 || word(b, p + 12)? != 0 {
-        return Err("expected a single triangle submesh".into());
+    if !(1..=4096).contains(&parts) {
+        return Err("invalid submesh count".into());
     }
-    let count = word(b, p + 4)?;
-    p += 48;
-    // Empty blend shapes, bind poses, bone hashes, root hash, bounds and weights.
-    if slice(b, p, 36)?.iter().any(|v| *v != 0) || slice(b, p + 36, 1)?[0] != 0 {
-        return Err("compressed or skinned mesh".into());
+    let mut spans = vec![];
+    let mut count = 0;
+    for _ in 0..parts {
+        let n = word(b, p + 4)?;
+        if word(b, p + 8)? != 0 || n % 3 != 0 || n > 3_000_000 - count {
+            return Err("unsupported submesh".into());
+        }
+        spans.push((word(b, p)?, n, word(b, p + 12)?));
+        count += n;
+        p += 48;
     }
-    p += 40;
+    if slice(b, p, 16)?.iter().any(|&x| x != 0) {
+        return Err("blend shapes unsupported".into());
+    }
+    p += 16;
+    let bounded = |p: usize| -> Result<usize> {
+        let n = word(b, p)?;
+        if n > 65536 {
+            return Err("bone limit".into());
+        }
+        Ok(n)
+    };
+    let nposes = bounded(p)?;
+    p += 4;
+    let poses = (0..nposes)
+        .map(|i| vector::<16>(b, p + i * 64))
+        .collect::<Result<Vec<_>>>()?;
+    p += nposes * 64;
+    let nb = bounded(p)?;
+    p += 4;
+    let bones = (0..nb)
+        .map(|i| word(b, p + i * 4))
+        .collect::<Result<Vec<_>>>()?;
+    p += nb * 4 + 4;
+    p += 4 + bounded(p)? * 24;
+    if word(b, p)? != 0 || slice(b, p + 4, 1)?[0] != 0 {
+        return Err("variable skin or compressed mesh".into());
+    }
+    p += 8;
     let width = match word(b, p)? {
         0 => 2,
         1 => 4,
         _ => return Err("bad index format".into()),
     };
     let len = word(b, p + 4)?;
-    if count > 3_000_000 || count % 3 != 0 || len != count * width {
+    if count > 3_000_000 || count % 3 != 0 || len < count * width {
         return Err("invalid index buffer".into());
     }
     let ix = slice(b, p + 8, len)?;
@@ -109,7 +157,7 @@ fn mesh(b: &[u8]) -> Result<MeshData> {
         let Some(&[stream, offset, format, count]) = attrs.get(ch) else {
             return Ok(vec![]);
         };
-        if count == 0 || format != 0 || count != dim {
+        if count == 0 || !matches!(format, 0 | 2 | 3) || count != dim {
             return Ok(vec![]);
         }
         let i = stream as usize;
@@ -117,7 +165,12 @@ fn mesh(b: &[u8]) -> Result<MeshData> {
             .map(|j| {
                 let mut v = [0.; 3];
                 for (a, x) in v.iter_mut().take(dim as usize).enumerate() {
-                    *x = float(data, starts[i] + j * strides[i] + offset as usize + a * 4)?
+                    let base = starts[i] + j * strides[i] + offset as usize;
+                    *x = match format {
+                        2 => data[base + a] as f32 / 255.,
+                        3 => (data[base + a] as i8 as f32 / 127.).max(-1.),
+                        _ => float(data, base + a * 4)?,
+                    }
                 }
                 Ok(v)
             })
@@ -130,21 +183,57 @@ fn mesh(b: &[u8]) -> Result<MeshData> {
     let normals = read(1, 3)?;
     let uv = read(4, 2)?.into_iter().map(|[x, y, _]| [x, y]).collect();
     let mut indices = Vec::with_capacity(count);
-    for i in 0..count {
-        let v = if width == 2 {
-            short(ix, i * 2)?
-        } else {
-            word(ix, i * 4)?
-        };
-        if v >= n {
-            return Err("vertex index out of range".into());
+    let mut weights = vec![];
+    let mut joints = vec![];
+    if let (Some(&[ws, wo, 0, 4]), Some(&[js, jo, jf @ (6 | 8 | 10), 4])) =
+        (attrs.get(12), attrs.get(13))
+    {
+        for i in 0..n {
+            let wp = starts[ws as usize] + i * strides[ws as usize] + wo as usize;
+            weights.push(vector::<4>(data, wp)?);
+            let jp = starts[js as usize] + i * strides[js as usize] + jo as usize;
+            let mut ids = [0; 4];
+            for (j, v) in ids.iter_mut().enumerate() {
+                *v = match jf {
+                    6 => data[jp + j] as usize,
+                    8 => short(data, jp + 2 * j)?,
+                    _ => word(data, jp + 4 * j)?,
+                };
+                if *v >= nposes {
+                    return Err("invalid joint".into());
+                }
+            }
+            joints.push(ids);
         }
-        indices.push(v as u32)
     }
-    Ok(MeshData {
-        geometry: Geometry { positions, indices },
-        normals,
-        uv,
+    for &(start, len, base) in &spans {
+        if start % width != 0 {
+            return Err("unaligned index".into());
+        }
+        for i in start / width..start / width + len {
+            let v = if width == 2 {
+                short(ix, i * 2)?
+            } else {
+                word(ix, i * 4)?
+            };
+            let v = v.checked_add(base).ok_or("index overflow")?;
+            if v >= n {
+                return Err("vertex index out of range".into());
+            }
+            indices.push(v as u32)
+        }
+    }
+    Ok(Model {
+        poses,
+        bones,
+        weights,
+        joints,
+        parts: spans.iter().map(|x| x.1).collect(),
+        mesh: MeshData {
+            geometry: Geometry { positions, indices },
+            normals,
+            uv,
+        },
     })
 }
 /// Material shader and named texture slots. References use the Unity file and object IDs.
@@ -162,6 +251,10 @@ impl Session<'_> {
     }
     /// Decode positions, triangles, normals and UV0 across vertex streams.
     pub fn mesh_data(&self, path: &str, id: i64) -> Result<MeshData> {
+        Ok(self.model(path, id)?.mesh)
+    }
+    /// Read all supported submeshes and fixed-width skin channels.
+    pub fn model(&self, path: &str, id: i64) -> Result<Model> {
         let f = self.serialized_file(path)?;
         let o = f
             .object(id)
@@ -396,7 +489,31 @@ impl Session<'_> {
         let s =
             Sprite::read(&f, f.object(id).ok_or("missing sprite")?).map_err(|e| e.to_string())?;
         let packed = s.atlas.file_id == 0 && s.atlas.path_id != 0;
-        let placement = if packed {
+        let placement = if s.atlas.file_id > 0 {
+            let name = f
+                .externals()
+                .get(s.atlas.file_id as usize - 1)
+                .ok_or("atlas reference")?
+                .path
+                .rsplit('/')
+                .next()
+                .ok_or("atlas path")?;
+            let sibling = format!(
+                "{}/{}",
+                path.rsplit_once('/').ok_or("missing base")?.0,
+                name
+            );
+            let other = self.serialized_file(&sibling)?;
+            SpriteAtlas::read(
+                &other,
+                other
+                    .object(s.atlas.path_id)
+                    .ok_or("missing external atlas")?,
+            )
+            .map_err(|e| e.to_string())?
+            .placement(&s.render_data_key)
+            .ok_or("external placement")?
+        } else if packed {
             SpriteAtlas::read(&f, f.object(s.atlas.path_id).ok_or("missing atlas")?)
                 .map_err(|e| e.to_string())?
                 .placement(&s.render_data_key)
@@ -420,6 +537,22 @@ impl Session<'_> {
     }
 }
 fn rotations(b: &[u8]) -> Result<Value> {
+    Ok(clip(b, false)?.0)
+}
+impl Session<'_> {
+    /// Rotation, Euler, position and scale tracks from an uncompressed modern player clip.
+    pub fn animation(&self, path: &str, id: i64) -> Result<Value> {
+        let f = self.serialized_file(path)?;
+        let o = f
+            .object(id)
+            .filter(|o| o.class_id() == 74)
+            .ok_or("expected AnimationClip")?;
+        let (mut result, tracks) = clip(f.bytes(o).ok_or("missing animation")?, true)?;
+        result["vectors"] = tracks;
+        Ok(result)
+    }
+}
+fn clip(b: &[u8], vectors: bool) -> Result<(Value, Value)> {
     let mut p = 0;
     let name = string(b, &mut p)?;
     if slice(b, p, 4)?[1] != 0 {
@@ -446,7 +579,39 @@ fn rotations(b: &[u8]) -> Result<Value> {
         p += 12;
         tracks.push(json!({"path":string(b,&mut p)?,"pre":params[0],"post":params[1],"order":params[2],"keys":keys}))
     }
-    Ok(json!({"name":name,"tracks":tracks}))
+    let rotation = json!({"name":name,"tracks":tracks});
+    if !vectors {
+        return Ok((rotation, Value::Null));
+    }
+    if word(b, p)? != 0 {
+        return Err("compressed rotation curves".into());
+    }
+    p += 4;
+    let mut extra = json!({});
+    for kind in ["euler", "position", "scale"] {
+        let n = word(b, p)?;
+        p += 4;
+        if n > 4096 {
+            return Err("track limit".into());
+        }
+        let mut curves = vec![];
+        for _ in 0..n {
+            let count = word(b, p)?;
+            p += 4;
+            remaining = remaining.checked_sub(count).ok_or("key limit")?;
+            let mut keys = vec![];
+            for _ in 0..count {
+                slice(b, p, 68)?;
+                keys.push(json!({"time":float(b,p)?,"value":vector::<3>(b,p+4)?,"in":vector::<3>(b,p+16)?,"out":vector::<3>(b,p+28)?,"weighted":word(b,p+40)?,"in_weights":vector::<3>(b,p+44)?,"out_weights":vector::<3>(b,p+56)?}));
+                p += 68;
+            }
+            let params = [word(b, p)?, word(b, p + 4)?, word(b, p + 8)?];
+            p += 12;
+            curves.push(json!({"path":string(b,&mut p)?,"pre":params[0],"post":params[1],"order":params[2],"keys":keys}))
+        }
+        extra[kind] = Value::Array(curves)
+    }
+    Ok((rotation, extra))
 }
 #[cfg(test)]
 mod tests {

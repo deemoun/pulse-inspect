@@ -65,6 +65,8 @@ pub(super) fn objects(b: Vec<u8>, d: &mut Document, budget: Budget) -> Result<()
             114 => "MonoBehaviour",
             115 => "MonoScript",
             142 => "AssetBundle",
+            1001 => "PrefabInstance",
+            1001480554 => "Prefab",
             _ => "object",
         };
         let mut name = None;

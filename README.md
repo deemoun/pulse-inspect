@@ -2,7 +2,7 @@
 
 A Rust library and CLI for inspecting a single Android APK. Open a local file or pass a byte slice to get a deterministic inventory, size breakdown and technology hints with supporting paths. No Java, Android SDK, network calls or app execution at runtime.
 
-Version 0.7.0 is in local development under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
+Version 0.8.0 is in local development under [GPL-3.0-only](LICENSE). The crate is not published on crates.io.
 
 ## Try the CLI
 
@@ -16,7 +16,21 @@ cargo run --release --locked -- app.apk --json > report.json
 
 The executable is `target/release/pulse-inspect` on macOS and Linux, or `target\release\pulse-inspect.exe` on Windows. Text mode lists the ten largest compressed payloads by default. Use `--top 0` to hide them. The default JSON report contains all entries, so `--json` and `--top` are mutually exclusive. Exit codes are 0 for success, 1 for an inspection or output error and 2 for invalid arguments.
 
-## Desktop API in 0.7.0
+## What's new in 0.8.0
+
+- **Desktop** — expand folders and documents on demand with `desktop::Key`, follow local links with `expand`, search selected documents with `search_documents`, and use `preview` for media or document rows. The [worker example](examples/desktop.rs) returns data to the UI thread. Scope saved IDs to one APK. Row ordinals can change after a rebuild. The [Index schema](src/index.schema.json) covers summary caches. `refresh_index` rebuilds stale 0.7 summaries from the current APK.
+- **Flutter** — `Kernel::analyze` adds superclass edges, imports, exports, aliases and widget discovery. Direct superclass resolution skips complex annotations and generic declarations it cannot decode. `flutter(true)` checks implemented plugin interfaces and name candidates. Use `asset_references` for resolved manifest paths and `Framework::compare` for version, plugin and file changes. AOT snapshot records include file and virtual locations. Opening a v7 Rive member returns selected artboards, animations and state machine records up to the first unsupported property.
+- **Unity** — `deep::typetree::tree` selects a serialized schema by object ID. `Session::typed_object` reads supported fields, arrays and references in formats 17–22. Stripped schemas still require a supplied layout. `hierarchy`, `prefabs`, `asset_links` and `object_diff` expose local relationships and changes. IDs can be reassigned across builds. `model` handles multiple triangle submeshes and selected fixed-width skin data. OBJ and binary glTF exports represent static meshes. GLB currently includes positions and indices only. `preview_wav` encodes up to three seconds. Use `audio` for the original supported stream and `texture` for PNG.
+- **Native** — `PagedElf::open` reads stored ZIP entries directly and streams compressed entries to scratch. `open_with` supports a caller-managed private cache directory. Cache entries contain expanded libraries. Keep the directory private and manage disk retention in the host. Size and CRC detect accidental changes. Use `first_window` and `preview_window` with a previously verified APK identity for early rendering. Partial reads cannot verify a full payload checksum. `cached_page`, `set_row_budget`, `prefetch` and `metrics` support scrolling.
+- **Optional readers** — feature `mmap` expands compressed input into a bounded anonymous mapping. Feature `indexed` builds temporary Deflate checkpoints. Both are opt-in. See the [benchmark tables and limitations](VALIDATION-0.8.md) before choosing a strategy.
+
+```sh
+cargo run --release --example desktop -- app.apk
+cargo run --release --example resume -- app.apk lib/arm64-v8a/libapp.so
+cargo run --release -- debug.apk --framework kernel
+```
+
+## Desktop API
 
 Use `PulseInspect` for a file on disk. Opening validates the ZIP directory and binary manifest. The reader expands each requested root entry into memory. Use `deep::Session` for nested paths such as `bundle!/level0` and Unity object views.
 
@@ -49,9 +63,9 @@ pulse-inspect app.apk --framework unity
 cargo run --example lazy --no-default-features -- app.apk
 ```
 
-**Flutter** — `flutter(true)` includes DEX plugin name candidates. Pass `false` to skip DEX. The report includes engine evidence, build hints, snapshot headers and package assets. `kernel::Kernel::parse` indexes single-component debug Kernel v60, including declarations, library dependencies, partial reads and package groups. Synthetic properties are field candidates. This reader cannot recover Dart source from release AOT. `localization_diff` compares flat string resources, `rive_header` reads version, ID and property keys, and `lottie_frame` renders a small asset-free animation to RGBA.
+**Flutter** — `flutter(true)` includes DEX plugin name candidates. Pass `false` to skip DEX. The report includes engine evidence, build hints, snapshot headers and package assets. `kernel::Kernel::parse` indexes single-component debug Kernel v54, v60, v69 and v74, including declarations, library dependencies, partial reads and package groups. Synthetic properties are field candidates. This reader cannot recover Dart source from release AOT. `localization_diff` compares flat string resources, `rive_header` reads version, ID and property keys, and `lottie_frame` renders a small asset-free animation to RGBA.
 
-**Unity** — `unity()` groups engines, assemblies, metadata and assets. Use `Document::assemblies` with `namespaces` for managed code. The existing IL2CPP layouts cover selected 24, 27, 29, 31 and 108 records. Check record widths before assuming support for another variant. `Session` adds `transform`, `behaviour` with caller-supplied aligned fields, `sprite` with local atlas lookup, `mesh_data` for inline float32 positions, normals and UV0, `material_properties`, `rotation_tracks` for uncompressed modern quaternion curves, and `waveform` for up to three seconds of supported audio. Texture previews include selected ASTC, ETC and BC formats. External atlases, arbitrary type trees and compressed animation curves remain outside this release.
+**Unity** — `unity()` groups engines, assemblies, metadata and assets. Use `Document::assemblies` with `namespaces` for managed code. The existing IL2CPP layouts cover selected 24, 27, 29, 31 and 108 records. Check record widths before assuming support for another variant. `Session` adds `transform`, `behaviour` with caller-supplied aligned fields, `sprite` with local atlas lookup, `mesh_data` for inline float32 positions, normals and UV0, `material_properties`, `rotation_tracks` for uncompressed modern quaternion curves, and `waveform` for up to three seconds of supported audio. Texture previews include selected ASTC, ETC and BC formats. External sprite atlases are limited to sibling files. Animation supports uncompressed quaternion, Euler, position and scale curves in selected modern clips.
 
 See [0.7 validation](VALIDATION-0.7.md), [the API example](examples/lazy.rs) and [the corpus checks](examples/frameworks.rs).
 
@@ -86,7 +100,7 @@ Paths and object IDs vary between packages. Check the inventory first. The follo
 | 19–20. JavaScript | `readable` adds register-level pseudocode for common Hermes operations and preserves the original rows. `module` opens Metro text or RAM modules by ID, with optional UTF-16 source-map lookup for text bundles. |
 | 21–24. Native navigation | `Native::row_at` synchronizes hex offsets with decoded instructions. `groups` groups functions by demangled scope. `source_line` resolves DWARF line numbers when present. `Report::native_dot` emits a Graphviz dependency graph. |
 | 25–28. Native details | `compare_abi` compares exported symbols and byte counts. Section and function sizes are available through `sections` and `symbols`. `symbol_help` and `Instruction::help` supply short offline hints. |
-| 29–32. Loading and indexing | `PagedElf` streams one ELF into temporary storage, reads code windows on demand and demangles visible function search results only. `Catalog::save` and `restore` bind local results to the APK digest and crate version. Store caches privately as they contain application text. Index callbacks deliver batches in path order. |
+| 29–32. Loading and indexing | `PagedElf` opens a stored ELF directly or streams a compressed member into temporary storage, reads code windows on demand and demangles visible function search results only. `Catalog::save` and `restore` bind local results to the APK digest and crate version. Store caches privately as they contain application text. Index callbacks deliver batches in path order. |
 | 33–38. Integration | `Operations`, `Control` and `Event` share progress and cancellation across inspection, native loading, documents, indexing and export. Use typed `Target`, `Preview` and scene records for UI state. `Budget` and the index byte allowance bound components, not total RSS. Indexing uses up to four scoped workers. [Benchmarks and validation](EXPLORER-VALIDATION.md) compare the versions. |
 
 Call synchronous methods from a worker. Cancellation is cooperative between stages, chunks, files and indexed rows. One parser call can run to completion. Cancelling an export leaves completed files on disk. Use `--paged` for a smaller working set and `--offset` for code windows. A compressed ELF must still be decompressed completely. Full metadata and DWARF use the in-memory reader.
@@ -281,7 +295,7 @@ Use `--large-native` for engine-heavy APKs. It raises the per-ELF and aggregate 
 
 Optional version probes read up to 128 bytes per META-INF marker, 16 MiB per Unity file and 48 MiB for the Android bundle. JS probes cover up to 32 bundles and 64 MiB combined. PulseInspect examines at most 16 DEX files with a 32 MiB individual and 96 MiB combined budget. Large or unreadable optional sources may yield no version. ZIP sizes are declared values. CRC checks cover decoded data only. These budgets limit input sizes, not peak process memory.
 
-The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.7.0.
+The inspector rejects missing or unreadable binary manifests, ambiguous paths, duplicate names, incomplete directory counts, overlapping files and oversized inputs. Inspect a split APK separately. Android App Bundles, plain XML projects, decompilation and runtime inspection are outside 0.8.0.
 
 ## Development
 

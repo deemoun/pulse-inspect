@@ -2,7 +2,7 @@
 #[cfg(feature = "unity")]
 mod geometry;
 #[cfg(feature = "unity")]
-pub use geometry::{FieldType, Geometry, Material, MeshData, SceneNode};
+pub use geometry::{FieldType, Geometry, Material, MeshData, Model, SceneNode};
 mod catalog;
 pub use catalog::{Catalog, Control, Event, Operations, Record, Step, Target, Workspace};
 mod archive;
@@ -12,7 +12,7 @@ mod framework;
 #[cfg(feature = "react")]
 mod js;
 mod managed;
-mod media;
+pub(crate) mod media;
 #[cfg(feature = "unity")]
 mod unity;
 mod views;
@@ -242,21 +242,7 @@ impl<'a> Session<'a> {
     #[cfg(feature = "media")]
     pub fn thumbnail(&self, path: &str) -> Result<Vec<u8>> {
         let data = self.payload(path)?;
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(&data))
-            .with_guessed_format()
-            .map_err(|e| e.to_string())?;
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(64 << 20);
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        reader.limits(limits);
-        let decoded = reader.decode().map_err(|e| e.to_string())?;
-        let mut out = std::io::Cursor::new(Vec::new());
-        decoded
-            .thumbnail(512, 512)
-            .write_to(&mut out, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
-        Ok(out.into_inner())
+        thumbnail_bytes(&data)
     }
     /// Write a raw member into an explicitly chosen new file.
     pub fn export(&self, path: &str, destination: &Path) -> Result<()> {
@@ -398,6 +384,10 @@ pub(crate) fn parse_member(
 ) -> Result<Document> {
     #[cfg(not(feature = "unity"))]
     let _ = budget;
+    #[cfg(feature = "flutter")]
+    if b.starts_with(b"RIVE") && path.ends_with(".riv") {
+        return rive::inspect(path, &b);
+    }
     let mut d = Document {
         path: path.into(),
         cost: path.len() + 128,
@@ -467,3 +457,31 @@ pub(crate) fn parse_member(
         .sum::<usize>();
     Ok(d)
 }
+
+#[cfg(feature = "unity")]
+pub mod typetree;
+
+#[cfg(feature = "unity")]
+mod assets;
+
+#[cfg(feature = "media")]
+fn thumbnail_bytes(data: &[u8]) -> Result<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&data))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(64 << 20);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|e| e.to_string())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded
+        .thumbnail(512, 512)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+#[cfg(feature = "flutter")]
+pub mod rive;

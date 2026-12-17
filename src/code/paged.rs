@@ -19,9 +19,257 @@ pub struct Section {
     /// Executable section.
     pub executable: bool,
 }
-/// A decompressed, private temporary file. Dropped with this handle.
-pub struct PagedElf {
+trait Source: Read + Seek + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe {}
+impl<T: Read + Seek + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe> Source
+    for T
+{
+}
+struct Window {
     file: File,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+impl Read for Window {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = b.len().min((self.len - self.pos) as usize);
+        let got = self.file.read(&mut b[..n])?;
+        self.pos += got as u64;
+        Ok(got)
+    }
+}
+impl Seek for Window {
+    fn seek(&mut self, s: SeekFrom) -> std::io::Result<u64> {
+        let p = match s {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+        }
+        .filter(|&x| x <= self.len)
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.file.seek(SeekFrom::Start(
+            self.start
+                .checked_add(p)
+                .ok_or(std::io::ErrorKind::InvalidInput)?,
+        ))?;
+        self.pos = p;
+        Ok(p)
+    }
+}
+/// ELF backing strategy for a single session.
+#[derive(Default, Clone, Debug)]
+#[non_exhaustive]
+pub enum Backing {
+    /// Stored ZIP entries use a bounded read window. Compressed entries use private scratch.
+    #[default]
+    Auto,
+    /// Reuse validated expanded members in an application-private directory.
+    Cache(std::path::PathBuf),
+    /// Expand into an anonymous writable mapping, capped at the supplied member limit.
+    #[cfg(feature = "mmap")]
+    Mapped,
+    /// Experimental seekable Deflate with temporary checkpoints.
+    #[cfg(feature = "indexed")]
+    Indexed,
+}
+/// Timings and reuse for this reader.
+#[derive(Default, Debug, Serialize)]
+pub struct Metrics {
+    /// Time until section metadata is available.
+    pub open_us: u128,
+    /// Actual strategy selected.
+    pub source: &'static str,
+    /// Decoded page cache hits.
+    pub hits: usize,
+    /// Pages decoded.
+    pub misses: usize,
+    /// Cumulative page decoder time.
+    pub decode_us: u128,
+}
+type Cached = (u64, Option<Isa>, usize, Arc<Page>);
+fn io<T>(r: std::io::Result<T>) -> Result<T> {
+    r.map_err(|_| Diagnostic::Io)
+}
+fn backing(
+    path: &Path,
+    name: &str,
+    max: u64,
+    strategy: Backing,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<(Box<dyn Source>, u64, &'static str)> {
+    let src = io(File::open(path))?;
+    let window = io(src.try_clone())?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(262144, src))
+        .map_err(|_| Diagnostic::Invalid)?;
+    if zip.has_duplicate_names() {
+        return Err(Diagnostic::Invalid);
+    }
+    let mut entry = zip.by_name(name).map_err(|_| Diagnostic::Member)?;
+    let size = entry.size();
+    let crc = entry.crc32();
+    if size == 0 || size > max.min(512 << 20) {
+        return Err(Diagnostic::Limit);
+    }
+    if !progress(0, size) {
+        return Err(Diagnostic::Cancelled);
+    }
+    let start = entry.data_start().ok_or(Diagnostic::Invalid)?;
+    let len = entry.compressed_size();
+    if start.checked_add(len).ok_or(Diagnostic::Invalid)? > io(window.metadata())?.len() {
+        return Err(Diagnostic::Invalid);
+    }
+    if entry.compression() == zip::CompressionMethod::Stored {
+        if size != len {
+            return Err(Diagnostic::Invalid);
+        }
+        let mut w = Window {
+            file: window,
+            start,
+            len,
+            pos: 0,
+        };
+        io(w.rewind())?;
+        if !progress(size, size) {
+            return Err(Diagnostic::Cancelled);
+        }
+        return Ok((Box::new(w), size, "direct"));
+    }
+    let mut buf = vec![0; 262144];
+    #[cfg(feature = "indexed")]
+    if matches!(strategy, Backing::Indexed)
+        && entry.compression() == zip::CompressionMethod::Deflated
+    {
+        use indexed_deflate::{DeflateDecoder, DeflateIndexBuilder};
+        let mut w = Window {
+            file: window,
+            start,
+            len,
+            pos: 0,
+        };
+        io(w.rewind())?;
+        let mut index = io(tempfile::tempfile())?;
+        let mut builder = DeflateIndexBuilder::new(&mut w, &mut index, Default::default())
+            .map_err(|_| Diagnostic::Invalid)?;
+        let mut hash = crc32fast::Hasher::new();
+        let mut pos = 0;
+        loop {
+            let n = io(builder.read(&mut buf))?;
+            if n == 0 {
+                break;
+            }
+            pos += n as u64;
+            if pos > size {
+                return Err(Diagnostic::Invalid);
+            }
+            hash.update(&buf[..n]);
+            if !progress(pos, size) {
+                return Err(Diagnostic::Cancelled);
+            }
+        }
+        if pos != size || hash.finalize() != crc {
+            return Err(Diagnostic::Invalid);
+        }
+        builder.finish().map_err(|_| Diagnostic::Invalid)?;
+        io(w.rewind())?;
+        io(index.rewind())?;
+        let decoder = DeflateDecoder::new(w, index).map_err(|_| Diagnostic::Invalid)?;
+        return Ok((Box::new(decoder), size, "indexed"));
+    }
+    #[cfg(feature = "mmap")]
+    if matches!(strategy, Backing::Mapped) {
+        let mut map = io(memmap2::MmapMut::map_anon(size as usize))?;
+        for (i, chunk) in map.chunks_mut(buf.len()).enumerate() {
+            io(entry.read_exact(chunk))?;
+            if !progress(((i + 1) * buf.len()).min(size as usize) as u64, size) {
+                return Err(Diagnostic::Cancelled);
+            }
+        }
+        if io(entry.read(&mut buf))? != 0 || crc32fast::hash(&map) != crc {
+            return Err(Diagnostic::Invalid);
+        }
+        return Ok((
+            Box::new(std::io::Cursor::new(io(map.make_read_only())?)),
+            size,
+            "mapped",
+        ));
+    }
+    let cache = if let Backing::Cache(dir) = strategy {
+        use sha2::{Digest, Sha256};
+        io(std::fs::create_dir_all(&dir))?;
+        let mut digest = Sha256::new();
+        digest.update(path.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(name);
+        digest.update(format!("{:?}", io(window.metadata())?.modified().ok()));
+        let target = dir.join(format!(
+            "v1-{}-{size}-{crc:08x}",
+            digest
+                .finalize()
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>()
+        ));
+        if let Ok(mut file) = File::open(&target)
+            && io(file.metadata())?.len() == size
+        {
+            let mut hash = crc32fast::Hasher::new();
+            let mut pos = 0;
+            while pos < size {
+                let n = io(file.read(&mut buf))?;
+                if n == 0 {
+                    break;
+                }
+                pos += n as u64;
+                hash.update(&buf[..n]);
+                if !progress(pos, size) {
+                    return Err(Diagnostic::Cancelled);
+                }
+            }
+            if pos == size && hash.finalize() == crc {
+                io(file.rewind())?;
+                return Ok((Box::new(file), size, "cache"));
+            }
+        }
+        Some((io(tempfile::NamedTempFile::new_in(dir))?, target))
+    } else {
+        None
+    };
+    let mut file = match &cache {
+        Some((f, _)) => io(f.reopen())?,
+        None => io(tempfile::tempfile())?,
+    };
+    let mut pos = 0;
+    loop {
+        let n = entry.read(&mut buf).map_err(|_| Diagnostic::Invalid)?;
+        if n == 0 {
+            break;
+        }
+        pos += n as u64;
+        if pos > size {
+            return Err(Diagnostic::Invalid);
+        }
+        io(file.write_all(&buf[..n]))?;
+        if !progress(pos, size) {
+            return Err(Diagnostic::Cancelled);
+        }
+    }
+    if pos != size {
+        return Err(Diagnostic::Invalid);
+    }
+    if let Some((temp, target)) = cache {
+        drop(file);
+        file = temp.persist(target).map_err(|_| Diagnostic::Io)?;
+    }
+    io(file.rewind())?;
+    Ok((Box::new(file), size, "scratch"))
+}
+/// Seekable ELF with bounded page caching.
+pub struct PagedElf {
+    file: Box<dyn Source>,
+    cache: VecDeque<Cached>,
+    rows: usize,
+    /// Per-reader counters.
+    pub metrics: Metrics,
     markers: Vec<(u64, Option<Isa>)>,
     /// Machine default. For stripped ARM32, pass Thumb explicitly where appropriate.
     pub isa: Isa,
@@ -34,37 +282,20 @@ impl PagedElf {
         path: impl AsRef<Path>,
         name: &str,
         max: u64,
-        mut progress: impl FnMut(u64, u64) -> bool,
+        progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<Self> {
-        let src = File::open(path).map_err(|_| Diagnostic::Io)?;
-        let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(262144, src))
-            .map_err(|_| Diagnostic::Invalid)?;
-        let mut entry = zip.by_name(name).map_err(|_| Diagnostic::Member)?;
-        let size = entry.size();
-        if size > max.min(512 << 20) {
-            return Err(Diagnostic::Limit);
-        }
-        let mut file = tempfile::tempfile().map_err(|_| Diagnostic::Io)?;
-        let mut buf = vec![0; 262144];
-        let mut pos = 0;
-        loop {
-            if !progress(pos, size) {
-                return Err(Diagnostic::Cancelled);
-            }
-            let n = entry.read(&mut buf).map_err(|_| Diagnostic::Invalid)?;
-            if n == 0 {
-                break;
-            }
-            pos += n as u64;
-            if pos > size {
-                return Err(Diagnostic::Invalid);
-            }
-            file.write_all(&buf[..n]).map_err(|_| Diagnostic::Io)?;
-        }
-        if pos != size {
-            return Err(Diagnostic::Invalid);
-        }
-        file.rewind().map_err(|_| Diagnostic::Io)?;
+        Self::open_with(path, name, max, Backing::Auto, progress)
+    }
+    /// Open with an explicit strategy.
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        name: &str,
+        max: u64,
+        strategy: Backing,
+        progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<Self> {
+        let now = std::time::Instant::now();
+        let (mut file, size, source) = backing(path.as_ref(), name, max, strategy, progress)?;
         let reader = ReadCache::new(&mut file);
         let obj = object::File::parse(&reader).map_err(|_| Diagnostic::Invalid)?;
         if !obj.is_little_endian() {
@@ -126,10 +357,70 @@ impl PagedElf {
             markers.sort_by_key(|r| r.0)
         }
         Ok(Self {
+            cache: VecDeque::new(),
+            rows: 8192,
+            metrics: Metrics {
+                open_us: now.elapsed().as_micros(),
+                source,
+                ..Default::default()
+            },
             markers,
             file,
             isa,
             sections,
+        })
+    }
+    /// Change the decoded-row budget. Zero disables caching.
+    pub fn set_row_budget(&mut self, n: usize) {
+        self.rows = n.min(32768);
+        self.cache.clear()
+    }
+    /// Reuse pages and evict least recently used entries by decoded row count.
+    pub fn cached_page(
+        &mut self,
+        offset: u64,
+        mode: Option<Isa>,
+        count: usize,
+    ) -> Result<Arc<Page>> {
+        if let Some(i) = self
+            .cache
+            .iter()
+            .position(|x| (x.0, x.1, x.2) == (offset, mode, count))
+        {
+            self.metrics.hits += 1;
+            let item = self.cache.remove(i).unwrap();
+            let page = item.3.clone();
+            self.cache.push_front(item);
+            return Ok(page);
+        }
+        let now = std::time::Instant::now();
+        let page = Arc::new(self.page(offset, mode, count)?);
+        self.metrics.misses += 1;
+        self.metrics.decode_us += now.elapsed().as_micros();
+        if self.rows > 0 && page.rows.len() <= self.rows {
+            while self.cache.len() >= 32
+                || self.cache.iter().map(|x| x.3.rows.len()).sum::<usize>() + page.rows.len()
+                    > self.rows
+            {
+                self.cache.pop_back();
+            }
+            self.cache.push_front((offset, mode, count, page.clone()));
+        }
+        Ok(page)
+    }
+    /// Warm the next page without blocking the UI thread.
+    pub fn prefetch(
+        reader: Arc<Mutex<Self>>,
+        offset: u64,
+        mode: Option<Isa>,
+        count: usize,
+    ) -> std::thread::JoinHandle<Result<()>> {
+        std::thread::spawn(move || {
+            reader
+                .lock()
+                .map_err(|_| Diagnostic::Io)?
+                .cached_page(offset, mode, count)
+                .map(drop)
         })
     }
     /// Decode a window. Select an explicit ARM state in a mixed section.
@@ -306,5 +597,96 @@ impl Instruction {
             "data" | "unknown" => "Raw bytes",
             _ => "No description available",
         }
+    }
+}
+
+/// A resumable executable window from a previously inspected APK.
+/// Keep these coordinates with the corresponding APK identity.
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
+pub struct WindowHint {
+    /// ELF offset within the expanded member.
+    pub offset: u64,
+    /// Address of the first instruction.
+    pub address: u64,
+    /// Exclusive end of executable region.
+    pub end: u64,
+    /// Instruction set at the selected location.
+    pub isa: Isa,
+}
+impl PagedElf {
+    /// Save the first executable text location for the next session.
+    pub fn first_window(&self, mode: Option<Isa>) -> Result<WindowHint> {
+        let section = self
+            .sections
+            .iter()
+            .find(|s| s.name == ".text" && s.executable)
+            .ok_or(Diagnostic::Range)?;
+        let isa = mode.unwrap_or(self.isa);
+        if isa != self.isa && !(self.isa == Isa::Arm && isa == Isa::Thumb) {
+            return Err(Diagnostic::Architecture);
+        }
+        Ok(WindowHint {
+            offset: section.offset,
+            address: section.address,
+            end: section.offset + section.bytes,
+            isa,
+        })
+    }
+    /// Preview a known window before metadata indexing. A prefix read cannot
+    /// certify a whole member CRC. The caller must verify the saved APK identity.
+    pub fn preview_window(
+        path: impl AsRef<Path>,
+        member: &str,
+        hint: WindowHint,
+        count: usize,
+        mut progress: impl FnMut(u64, u64) -> bool,
+    ) -> Result<Page> {
+        if !(1..=4096).contains(&count) {
+            return Err(Diagnostic::Limit);
+        }
+        let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
+            262144,
+            io(File::open(path))?,
+        ))
+        .map_err(|_| Diagnostic::Invalid)?;
+        if zip.has_duplicate_names() {
+            return Err(Diagnostic::Member);
+        }
+        let mut file = zip.by_name(member).map_err(|_| Diagnostic::Member)?;
+        if hint.end > file.size() || hint.offset >= hint.end || hint.end > 512 << 20 {
+            return Err(Diagnostic::Range);
+        }
+        let len = (hint.end - hint.offset).min(count as u64 * 16);
+        hint.address.checked_add(len).ok_or(Diagnostic::Range)?;
+        let mut buf = vec![0u8; 262144];
+        let mut at = 0;
+        while at < hint.offset {
+            if !progress(at, hint.offset + len) {
+                return Err(Diagnostic::Cancelled);
+            }
+            let n = (hint.offset - at).min(buf.len() as u64) as usize;
+            io(file.read_exact(&mut buf[..n]))?;
+            at += n as u64;
+        }
+        buf.truncate(len as usize);
+        io(file.read_exact(&mut buf))?;
+        if !progress(at + len, at + len) {
+            return Err(Diagnostic::Cancelled);
+        }
+        let rows = decode(&buf, hint.isa, hint.address, hint.offset, count)?;
+        let next = rows
+            .last()
+            .map(|r| r.offset + r.bytes.len() as u64)
+            .filter(|&v| v < hint.end);
+        Ok(Page { rows, next })
+    }
+    /// Open independent members with up to two workers in selection order.
+    pub fn open_pair(path: &Path, names: [&str; 2], max_total: u64) -> Result<[Self; 2]> {
+        std::thread::scope(|s| {
+            let open = |name| Self::open(path, name, max_total / 2, |_, _| true);
+            let a = s.spawn(move || open(names[0]));
+            let b = open(names[1]);
+            Ok([a.join().map_err(|_| Diagnostic::Io)??, b?])
+        })
     }
 }

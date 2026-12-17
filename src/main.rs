@@ -314,7 +314,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arg::new("framework")
                 .long("framework")
                 .value_parser(["flutter", "unity", "kernel"])
-                .help("Inspect Flutter with plugin candidates, Unity footprint or Dart Kernel v60"),
+                .help("Inspect Flutter with plugin candidates, Unity footprint or Dart Kernel 54/60/69/74"),
         )
         .group(clap::ArgGroup::new("view").args([
             "tree",
@@ -483,7 +483,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match mode.as_str() {
             "kernel" => serde_json::to_writer(
                 &mut out,
-                &pulse_inspect::kernel::Kernel::parse(
+                &pulse_inspect::kernel::Kernel::analyze(
                     &apk.read("assets/flutter_assets/kernel_blob.bin")?,
                 )?,
             )?,

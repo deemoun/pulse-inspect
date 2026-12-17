@@ -217,6 +217,12 @@ pub(super) fn asset(name: &str, b: &[u8], d: &mut Document) -> Result<()> {
                                 )?,
                                 d,
                             )?;
+                            if let Some(item) = d.items.last_mut() {
+                                item.fields["symbol"] = json!(n);
+                                item.fields["file_offset"] = json!(off);
+                                item.fields["virtual_address"] = json!(sym.st_value);
+                                item.fields["symbol_bytes"] = json!(sym.st_size);
+                            }
                             break;
                         }
                     }

@@ -1,10 +1,10 @@
-//! Dart Kernel v60 component index, canonical names and library dependencies.
+//! Dart Kernel 54/60/69/74 component index, canonical names and library dependencies.
 //! Layout reference <https://github.com/dart-lang/sdk/blob/2.13.0/pkg/kernel/binary.md>
 use crate::{InspectError, InspectResult};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 fn bad() -> InspectError {
-    InspectError::Invalid("malformed Kernel v60 index".into())
+    InspectError::Invalid("malformed Kernel 54/60/69/74 index".into())
 }
 fn be(b: &[u8], i: usize) -> InspectResult<usize> {
     Ok(u32::from_be_bytes(
@@ -81,21 +81,31 @@ fn offsets(b: &[u8], end: usize, start: usize) -> InspectResult<(usize, Vec<usiz
     Ok((p, list))
 }
 impl Kernel {
-    /// Parse a v60 component. Other revisions retain the legacy library span viewer.
+    /// Parse a 54/60/69/74 component. Other revisions retain the legacy library span viewer.
     pub fn parse(b: &[u8]) -> InspectResult<Self> {
+        Ok(Self::analyze(b)?.kernel)
+    }
+    /// Decode import modifiers and supported superclass types.
+    pub fn analyze(b: &[u8]) -> InspectResult<Analysis> {
+        let version = be(b, 4)?;
+        let mut links = Vec::new();
+        let mut parents = BTreeMap::new();
+        let mut unresolved = 0;
         if b.len() < 56
             || be(b, 0)? != 0x90abcdef
-            || be(b, 4)? != 60
+            || !matches!(version, 54 | 60 | 69 | 74)
             || be(b, b.len() - 4)? != b.len()
         {
             return Err(InspectError::Invalid(
-                "expected single Dart Kernel v60 component".into(),
+                "expected single Dart Kernel 54/60/69/74 component".into(),
             ));
         }
         let (index, libs) = offsets(b, b.len() - 4, 18)?;
-        let base = index.checked_sub(32).ok_or_else(bad)?;
-        let canonical = be(b, base + 4)?;
-        let strings = be(b, base + 16)?;
+        let base = index
+            .checked_sub(if version >= 69 { 40 } else { 32 })
+            .ok_or_else(bad)?;
+        let canonical = be(b, base + if version >= 69 { 12 } else { 4 })?;
+        let strings = be(b, base + if version >= 69 { 24 } else { 16 })?;
         let mut reader = Reader(b.get(strings..base).ok_or_else(bad)?);
         let mut ends = vec![0];
         for _ in 0..reader.count()? {
@@ -145,7 +155,10 @@ impl Kernel {
             } else {
                 for _ in 0..r.count()? {
                     r.uint()?;
-                    r.uint()?;
+                    let flags = r.uint()?;
+                    if flags > 3 {
+                        return Err(bad());
+                    }
                     if r.uint()? != 0 {
                         out.partial.insert(uri.into());
                         break;
@@ -155,7 +168,17 @@ impl Kernel {
                         .checked_sub(target.len() + 64)
                         .ok_or(InspectError::Limit)?;
                     imports.insert(target.into());
-                    r.uint()?;
+                    let prefix = string(r.uint()?)?;
+                    limit = limit
+                        .checked_sub(uri.len() + target.len() + prefix.len() + 96)
+                        .ok_or(InspectError::Limit)?;
+                    links.push(LibraryLink {
+                        from: uri.into(),
+                        to: target.into(),
+                        export: flags & 1 != 0,
+                        deferred: flags & 2 != 0,
+                        prefix: prefix.into(),
+                    });
                     for _ in 0..r.count()? {
                         r.uint()?;
                         for _ in 0..r.count()? {
@@ -170,7 +193,23 @@ impl Kernel {
                 if b.get(at) != Some(&2) {
                     return Err(bad());
                 }
-                positions.insert(Reader(&b[at + 1..]).uint()?, at);
+                let mut class = Reader(&b[at + 1..]);
+                let id = class.uint()?;
+                positions.insert(id, at);
+                let qualified = |id: usize| -> InspectResult<String> {
+                    let &(owner, name) = names.get(id).ok_or_else(bad)?;
+                    Ok(format!("{}#{name}", get(owner)?))
+                };
+                if let Ok(Some(parent)) = class.parent() {
+                    let key = qualified(id)?;
+                    let base = qualified(parent)?;
+                    limit = limit
+                        .checked_sub(key.len() + base.len() + 80)
+                        .ok_or(InspectError::Limit)?;
+                    parents.insert(key, base);
+                } else {
+                    unresolved += 1;
+                }
                 let end = be(b, classes_idx + (k + 1) * 4)?;
                 if end > classes_idx {
                     return Err(bad());
@@ -218,7 +257,13 @@ impl Kernel {
                 offset: positions.get(&id).copied(),
             });
         }
-        Ok(out)
+        Ok(Analysis {
+            kernel: out,
+            version,
+            links,
+            parents,
+            unresolved,
+        })
     }
 }
 impl Kernel {
@@ -233,5 +278,79 @@ impl Kernel {
             }
         }
         out
+    }
+}
+impl Reader<'_> {
+    fn parent(&mut self) -> InspectResult<Option<usize>> {
+        for _ in 0..6 {
+            self.uint()?;
+        }
+        if self.uint()? != 0 || self.uint()? != 0 || self.uint()? != 1 {
+            return Ok(None);
+        }
+        if !matches!(self.uint()?, 93 | 96) {
+            return Ok(None);
+        }
+        self.uint()?;
+        Ok(Some(self.uint()?))
+    }
+}
+/// A library dependency edge.
+#[derive(Debug, Serialize)]
+pub struct LibraryLink {
+    /// Containing URI.
+    pub from: String,
+    /// Referenced URI.
+    pub to: String,
+    /// Export directive.
+    pub export: bool,
+    /// Deferred import.
+    pub deferred: bool,
+    /// Import alias.
+    pub prefix: String,
+}
+/// Additional information from a debug component.
+#[derive(Debug, Serialize)]
+pub struct Analysis {
+    /// Declarations and offsets.
+    #[serde(flatten)]
+    pub kernel: Kernel,
+    /// Binary format revision.
+    pub version: usize,
+    /// Imports and exports.
+    pub links: Vec<LibraryLink>,
+    /// Qualified child and parent names keyed by URI#Class.
+    pub parents: BTreeMap<String, String>,
+    /// Classes with no resolved superclass including Object.
+    pub unresolved: usize,
+}
+impl Analysis {
+    /// Widget descendants confirmed through resolved superclass edges.
+    pub fn widgets(&self) -> Vec<&str> {
+        self.parents
+            .keys()
+            .filter(|key| {
+                let mut at = key.as_str();
+                for _ in 0..128 {
+                    let Some(base) = self.parents.get(at) else {
+                        return false;
+                    };
+                    if base == "package:flutter/src/widgets/framework.dart#Widget" {
+                        return true;
+                    }
+                    at = base;
+                }
+                false
+            })
+            .map(String::as_str)
+            .collect()
+    }
+    /// Class methods and canonical properties.
+    pub fn members<'a>(&'a self, uri: &str, name: &str) -> Vec<&'a Declaration> {
+        self.kernel
+            .declarations
+            .iter()
+            .filter(|d| d.library == uri && d.class.as_deref() == Some(name))
+            .collect()
     }
 }

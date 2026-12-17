@@ -1,0 +1,22 @@
+name: PulseInspect manual verification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable test --locked --no-default-features
+      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --all-features
+      - run: cargo +stable build --release --locked --bin pulse-inspect
+      - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo +stable package --locked
