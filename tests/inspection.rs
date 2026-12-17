@@ -451,3 +451,208 @@ fn native_cli_filters() {
     assert_eq!(run(&["--abi", "x86"]).status.code(), Some(2));
     assert_eq!(run(&["--native", "--top", "1"]).status.code(), Some(2));
 }
+#[test]
+fn additional_markers_and_evidence() {
+    for (path, t) in [
+        (
+            "META-INF/kotlin-project-structure-metadata.json",
+            T::KotlinMultiplatform,
+        ),
+        ("assets/www/ionic.js", T::Ionic),
+        ("lib/x86/libUE4.so", T::Unreal),
+        ("lib/x86/libcocos2dcpp.so", T::Cocos2dX),
+        ("lib/x86/libQt6Core_x86.so", T::Qt),
+        ("lib/x86/libNativeScript.so", T::NativeScript),
+        ("lib/x86/libpython3.11.so", T::Python),
+        ("assets/chaquopy/stdlib-common.zip", T::Chaquopy),
+        ("assemblies/Xamarin.Forms.Core.dll", T::Xamarin),
+        ("assemblies/arm64-v8a/Microsoft.Maui.dll", T::Maui),
+    ] {
+        let r = inspect_bytes(&apk(&[path])).unwrap();
+        let d = r.detections.iter().find(|d| d.technology == t).unwrap();
+        assert_eq!(d.evidence, [path]);
+        assert_eq!(d.signals.len(), 1);
+    }
+    let r = inspect_bytes(&apk(&[
+        "lib/x86/libQt6Core_x86.so",
+        "lib/arm64-v8a/libQt6Core_arm64-v8a.so",
+        "META-INF/x.kotlin_module",
+    ]))
+    .unwrap();
+    assert!(
+        !r.detections
+            .iter()
+            .any(|d| d.technology == T::KotlinMultiplatform)
+    );
+    assert_eq!(
+        r.detections
+            .iter()
+            .find(|d| d.technology == T::Qt)
+            .unwrap()
+            .confidence,
+        Confidence::Possible
+    );
+}
+#[test]
+fn framework_groups_and_sizes() {
+    let r = inspect_bytes(&apk(&[
+        "assets/flutter_assets/packages/icons/a.ttf",
+        "assets/flutter_assets/kernel_blob.bin",
+        "assets/bin/Data/Managed/Metadata/global-metadata.dat",
+        "assets/bin/Data/test.resource",
+        "lib/x86/libil2cpp.so",
+        "lib/x86/libunity.so",
+        "classes.dex",
+        "firebase-core.properties",
+    ]))
+    .unwrap();
+    let x = &r.explorer;
+    assert!(x.packages.contains("icons"));
+    assert_eq!(x.fonts.len(), 1);
+    assert_eq!(x.dart_payloads.len(), 1);
+    assert!(x.unity_backends.contains("IL2CPP"));
+    assert_eq!(x.unity_metadata.len(), 1);
+    assert_eq!(x.unity_resources.len(), 1);
+    assert!(x.sdks.contains_key("Firebase"));
+    assert_eq!(x.incomplete, ["classes.dex"]);
+    assert_eq!(
+        r.sizes.values().map(|s| s.packed).sum::<u64>(),
+        r.total.packed
+    );
+    assert_eq!(r.sizes[&pulse_inspect::SizeGroup::Code].files, 2);
+    assert_eq!(r.sizes[&pulse_inspect::SizeGroup::Engine].files, 2);
+}
+#[test]
+fn bundle_formats_and_preview() {
+    let js = format!("__d(foo);__r(0);{}", "алфавит".repeat(900));
+    let r = inspect_bytes(&archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("assets/index.android.bundle", js.as_bytes()),
+        ("assets/other.bundle", &[0xff]),
+        ("assets/public/index.html", b"<ion-app>"),
+        ("assets/www/ionic.js", b"abc"),
+    ]))
+    .unwrap();
+    assert_eq!(
+        r.explorer.bundles["assets/index.android.bundle"],
+        "Metro JavaScript"
+    );
+    assert_eq!(r.explorer.bundles["assets/other.bundle"], "Unknown");
+    let preview = &r.explorer.js_previews["assets/index.android.bundle"];
+    assert!(js.starts_with(preview) && preview.len() <= 4096);
+    assert_eq!(
+        r.detections
+            .iter()
+            .find(|d| d.technology == T::Ionic)
+            .unwrap()
+            .confidence,
+        Confidence::Likely
+    );
+}
+#[test]
+fn compare_hashes_and_labels() {
+    let mut data = arm64();
+    let a = inspect_bytes(&archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("lib/x86/liba.so", &data),
+        ("lib/x86/libb.so", b"oops"),
+        ("sentry.properties", b"1"),
+    ]))
+    .unwrap();
+    data.push(1);
+    let b = inspect_bytes(&archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("lib/x86/liba.so", &data),
+        ("lib/x86/libb.so", b"oops"),
+        ("assets/project.binary", b"1"),
+    ]))
+    .unwrap();
+    let diff = a.compare(&b);
+    assert_eq!(diff.changed_libraries, ["lib/x86/liba.so"]);
+    assert_eq!(diff.unverified_libraries, ["lib/x86/libb.so"]);
+    assert!(diff.added.contains("Framework: Godot"));
+    assert!(diff.removed.contains("SDK: Sentry"));
+    assert!(a.compare(&a).changed_libraries.is_empty());
+}
+#[test]
+fn cancellation_and_background() {
+    use pulse_inspect::Progress;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), apk(&["lib/x86/liba.so"])).unwrap();
+    let i = Inspector::default();
+    for stop in [
+        Progress::Reading(0, 0),
+        Progress::Inventory(0, 2),
+        Progress::Frameworks(0, 2),
+        Progress::Native(0, 1),
+        Progress::Summarizing,
+    ] {
+        assert!(
+            matches!(
+                i.inspect_with(file.path(), |p| p != stop),
+                Err(Error::Cancelled)
+            ),
+            "{stop:?}"
+        );
+    }
+    let job = i.spawn(file.path()).unwrap();
+    assert_eq!(job.join().unwrap(), i.inspect(file.path()).unwrap());
+}
+#[cfg(feature = "cli")]
+#[test]
+fn new_cli_views() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), apk(&["assets/index.android.bundle"])).unwrap();
+    for args in [
+        vec!["--explore"],
+        vec!["--sizes"],
+        vec!["--graph"],
+        vec!["--compare", file.path().to_str().unwrap()],
+        vec!["--native", "--symbols"],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_pulse-inspect"))
+            .arg(file.path())
+            .args(args)
+            .args(["--json", "--progress"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(!out.stderr.is_empty());
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+    }
+}
+#[test]
+fn full_js_and_assembly_store() {
+    let js = "x".repeat(7000);
+    let data = archive(&[
+        ("AndroidManifest.xml", &manifest()),
+        ("assets/app.jsbundle", js.as_bytes()),
+        (
+            "assemblies/assemblies.manifest",
+            b"1 Microsoft.Maui\n2 Microsoft.Maui.Controls\n",
+        ),
+    ]);
+    let r = Inspector {
+        js_preview_bytes: 8192,
+        ..Default::default()
+    }
+    .inspect_bytes(&data)
+    .unwrap();
+    assert_eq!(r.explorer.js_previews["assets/app.jsbundle"], js);
+    assert!(
+        r.detections
+            .iter()
+            .any(|d| d.technology == T::Maui && d.confidence == Confidence::Likely)
+    );
+    assert!(
+        Inspector {
+            js_preview_bytes: 0,
+            ..Default::default()
+        }
+        .inspect_bytes(&data)
+        .unwrap()
+        .explorer
+        .js_previews
+        .is_empty()
+    );
+}

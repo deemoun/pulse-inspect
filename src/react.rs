@@ -1,42 +1,11 @@
 //! Recognize the stable, literal Kotlin ReactNativeVersion.VERSION map.
 //! Never run code. Unknown layouts, missing keys and prereleases are omitted.
-use crate::{Category, Entry, VersionInfo, version::payload};
-use apkscope::{Apk, Dex, Limits, dex::ids::StringIdx};
+
+use apkscope::{Dex, dex::ids::StringIdx};
 
 const CLASS: &[u8] = b"Lcom/facebook/react/modules/systeminfo/ReactNativeVersion;";
 
-pub(super) fn scan(apk: &Apk<'_>, limits: Limits, entries: &[Entry]) -> Option<VersionInfo> {
-    let mut buf = Vec::new();
-    let mut remaining = 96u64 << 20;
-    for entry in entries
-        .iter()
-        .filter(|e| e.category == Category::Dex)
-        .take(16)
-    {
-        let cost = entry.unpacked.max(entry.packed);
-        if cost > remaining || cost > 32 << 20 {
-            continue;
-        }
-        remaining -= cost;
-        let Some(data) = payload(apk, &entry.path, limits, cost, &mut buf) else {
-            continue;
-        };
-        if memchr::memmem::find(&data, CLASS).is_none() {
-            continue;
-        }
-        if let Some(version) = from_dex(&data, limits) {
-            return Some(VersionInfo {
-                component: "React Native".into(),
-                version,
-                source: entry.path.clone(),
-            });
-        }
-    }
-    None
-}
-
-fn from_dex(data: &[u8], limits: Limits) -> Option<String> {
-    let (dex, _) = Dex::parse_with(data, &limits.with_string_bytes(4096)).ok()?;
+pub(super) fn from_dex(data: &[u8], dex: &Dex<'_>) -> Option<String> {
     let class = dex.class_by_descriptor(CLASS)?;
     let methods = class.data().ok()??;
     let initializer = methods.methods().take(32).flatten().find(|m| {

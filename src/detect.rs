@@ -37,6 +37,22 @@ pub enum Technology {
     Godot,
     /// Packaged web entry point.
     Web,
+    /// Multiplatform metadata, possibly from a dependency.
+    KotlinMultiplatform,
+    /// Ionic web components.
+    Ionic,
+    /// Epic Unreal Engine.
+    Unreal,
+    /// Cocos2d-x engine.
+    Cocos2dX,
+    /// Qt for Android.
+    Qt,
+    /// NativeScript runtime.
+    NativeScript,
+    /// Embedded Python.
+    Python,
+    /// Chaquopy Python integration.
+    Chaquopy,
 }
 impl fmt::Display for Technology {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -54,6 +70,14 @@ impl fmt::Display for Technology {
             Cordova => "Cordova",
             Capacitor => "Capacitor",
             Godot => "Godot",
+            KotlinMultiplatform => "Kotlin Multiplatform",
+            Ionic => "Ionic",
+            Unreal => "Unreal Engine",
+            Cocos2dX => "Cocos2d-x",
+            Qt => "Qt",
+            NativeScript => "NativeScript",
+            Python => "Python",
+            Chaquopy => "Chaquopy",
             Web => "Web assets",
             Kotlin => "Kotlin metadata",
             Compose => "Jetpack Compose",
@@ -77,6 +101,8 @@ pub struct Detection {
     /// Strength of the evidence.
     pub confidence: Confidence,
     /// Concrete archive paths, one per signal.
+    pub signals: Vec<String>,
+    /// Paths aligned with signals.
     pub evidence: Vec<String>,
 }
 
@@ -92,6 +118,27 @@ pub(super) fn detect(entries: &[Entry]) -> Vec<Detection> {
         };
         if let Some((_, name)) = library(path) {
             match name {
+                "libUE4.so" | "libUnreal.so" => add(Unreal, "engine"),
+                "libcocos2dcpp.so" | "libcocos2djs.so" | "libcocos2d.so" => add(Cocos2dX, "engine"),
+                "libNativeScript.so" | "libnativescript.so" => add(NativeScript, "runtime"),
+                "libchaquopy_java.so" | "libchaquopy_common.so" => {
+                    add(Chaquopy, "bridge");
+                    add(Python, "bridge");
+                }
+                s if s.starts_with("libpython3.") => add(Python, "runtime"),
+                s if ["libQt5Core", "libQt6Core", "libQt5Gui", "libQt6Gui"]
+                    .iter()
+                    .any(|p| {
+                        s.strip_prefix(p)
+                            .is_some_and(|tail| tail == ".so" || tail.starts_with('_'))
+                    }) =>
+                {
+                    add(Qt, if s.contains("Core") { "core" } else { "gui" })
+                }
+                s if s.contains("Microsoft.Maui.") && s.starts_with("lib_") => {
+                    add(Maui, "assembly");
+                    add(DotNet, "maui");
+                }
                 "libflutter.so" => add(Flutter, "engine"),
                 "libreactnative.so" | "libreactnativejni.so" => add(ReactNative, "runtime"),
                 "libhermes.so" => add(Hermes, "runtime"),
@@ -106,6 +153,43 @@ pub(super) fn detect(entries: &[Entry]) -> Vec<Detection> {
             }
         }
         match path {
+            "META-INF/kotlin-project-structure-metadata.json"
+            | "kotlin-project-structure-metadata.json" => {
+                add(KotlinMultiplatform, "project metadata")
+            }
+            s if s.starts_with("META-INF/") && s.ends_with(".kotlin_metadata") => {
+                add(KotlinMultiplatform, "common metadata")
+            }
+            "assets/www/lib/ionic/js/ionic.bundle.js"
+            | "assets/www/ionic.js"
+            | "assets/public/ionic.js" => add(Ionic, "script"),
+            s if (s.starts_with("assets/www/") || s.starts_with("assets/public/"))
+                && s.contains("/ionic/")
+                && s.ends_with(".css") =>
+            {
+                add(Ionic, "stylesheet")
+            }
+            "assets/app/tns_modules/tns-core-modules/package.json"
+            | "assets/app/tns_modules/@nativescript/core/package.json"
+            | "assets/metadata/treeNodeStream.dat" => add(NativeScript, "metadata"),
+            "assets/main.obb.png" | "assets/UE4CommandLine.txt" | "assets/UECommandLine.txt" => {
+                add(Unreal, "player data")
+            }
+            "assets/src/cocos2d-jsb.js" | "assets/cocos2d-js-min.js" => add(Cocos2dX, "script"),
+            s if s.starts_with("assets/chaquopy/") => {
+                add(Chaquopy, "assets");
+                add(Python, "assets");
+            }
+            s if s.starts_with("assets/python/") && s.ends_with(".py") => add(Python, "scripts"),
+            s if s.starts_with("assets/--Added-by-androiddeployqt--/") => add(Qt, "deployment"),
+            s if s.starts_with("assemblies/") && s.ends_with("/Microsoft.Maui.dll") => {
+                add(Maui, "assembly");
+                add(DotNet, "maui");
+            }
+            "assemblies/Xamarin.Forms.Core.dll" => {
+                add(Xamarin, "forms");
+                add(DotNet, "forms");
+            }
             COMPOSE_RUNTIME => add(Compose, "runtime"),
             COMPOSE_UI => add(Compose, "ui"),
             "kotlin/kotlin.kotlin_builtins" => add(Kotlin, "builtins"),
@@ -153,6 +237,7 @@ pub(super) fn detect(entries: &[Entry]) -> Vec<Detection> {
             } else {
                 Confidence::Possible
             },
+            signals: markers.keys().map(|s| s.to_string()).collect(),
             evidence: markers.into_values().map(str::to_owned).collect(),
         })
         .collect()

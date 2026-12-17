@@ -60,6 +60,16 @@ pub struct ElfInfo {
     pub build_id: Option<String>,
     /// Smallest PT_LOAD p_align. Does not establish installability.
     pub min_load_alignment: u64,
+    /// Named undefined dynamic symbols.
+    pub imports: BTreeSet<String>,
+    /// Defined global or weak externally visible dynamic symbols.
+    pub exports: BTreeSet<String>,
+    /// Some symbol names exceeded the report budget.
+    pub symbols_truncated: bool,
+    /// Hash of the uncompressed ELF.
+    pub sha256: String,
+    /// Dart VM / isolate snapshot symbol names and declared byte sizes.
+    pub dart_snapshots: std::collections::BTreeMap<String, u64>,
 }
 impl NativeLibrary {
     /// Borrow the metadata for successfully parsed objects.
@@ -71,7 +81,12 @@ impl NativeLibrary {
     }
 }
 
-fn parse(data: &[u8], abi: &str) -> Result<ElfInfo, &'static str> {
+fn parse(
+    data: &[u8],
+    abi: &str,
+    budget: &mut usize,
+    mut local: usize,
+) -> Result<ElfInfo, &'static str> {
     let elf = Elf::parse(data).map_err(|_| "invalid ELF")?;
     if elf.header.e_type != ET_DYN {
         return Err("expected ET_DYN");
@@ -120,7 +135,58 @@ fn parse(data: &[u8], abi: &str) -> Result<ElfInfo, &'static str> {
         .into_iter()
         .map(str::to_owned)
         .collect();
+    use sha2::{Digest, Sha256};
+    let mut dart_snapshots = std::collections::BTreeMap::new();
+    let mut imports = BTreeSet::new();
+    let mut exports = BTreeSet::new();
+    let mut symbols_truncated = false;
+
+    for sym in elf.dynsyms.iter() {
+        if !matches!(sym.st_bind(), 1 | 2 | 10) {
+            continue;
+        }
+        let set = if sym.st_shndx == 0 {
+            &mut imports
+        } else if matches!(sym.st_visibility(), 0 | 3) {
+            &mut exports
+        } else {
+            continue;
+        };
+        let Some(name) = elf.dynstrtab.get_at(sym.st_name) else {
+            continue;
+        };
+        if name.is_empty() || set.contains(name) {
+            continue;
+        }
+        if sym.st_shndx != 0
+            && matches!(
+                name,
+                "_kDartIsolateSnapshotData"
+                    | "_kDartIsolateSnapshotInstructions"
+                    | "_kDartVmSnapshotData"
+                    | "_kDartVmSnapshotInstructions"
+            )
+        {
+            dart_snapshots.insert(name.to_string(), sym.st_size);
+        }
+        let cost = name.len() + 64;
+        if cost > local || cost > *budget || name.len() > 4096 {
+            symbols_truncated = true;
+            continue;
+        }
+        local -= cost;
+        *budget -= cost;
+        set.insert(name.to_owned());
+    }
     Ok(ElfInfo {
+        dart_snapshots,
+        sha256: Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        imports,
+        exports,
+        symbols_truncated,
         machine,
         architecture: match machine {
             EM_AARCH64 => "AArch64",
@@ -145,15 +211,26 @@ pub(crate) fn scan(
     apk: &Apk<'_>,
     entries: &[Entry],
     limits: Limits,
-    per_file: u64,
-    mut remaining: u64,
+    inspector: &crate::Inspector,
+    progress: &mut impl FnMut(crate::Progress) -> bool,
     versions: &mut Vec<crate::VersionInfo>,
-) -> Vec<NativeLibrary> {
+) -> Result<Vec<NativeLibrary>, crate::Error> {
+    let per_file = inspector.max_library_bytes;
+    let mut remaining = inspector.max_native_bytes;
+    let mut budget = inspector.max_symbols_bytes;
+    let total = entries
+        .iter()
+        .filter(|e| e.category == Category::Native)
+        .count();
     let mut buf = Vec::new();
     entries
         .iter()
         .filter(|e| e.category == Category::Native)
-        .map(|e| {
+        .enumerate()
+        .map(|(i, e)| {
+            if !progress(crate::Progress::Native(i, total)) {
+                return Err(crate::Error::Cancelled);
+            }
             let (abi, name) = library(&e.path).expect("classified library");
             let cost = e.packed.max(e.unpacked);
             let inspection = if cost > per_file || cost > remaining {
@@ -170,7 +247,7 @@ pub(crate) fn scan(
                 let outcome = crate::version::payload(apk, &e.path, limits, cost, &mut buf)
                     .ok_or("unreadable payload, size or CRC mismatch")
                     .and_then(|data| {
-                        let info = parse(&data, abi)?;
+                        let info = parse(&data, abi, &mut budget, inspector.max_symbols_bytes / 8)?;
                         if name == "libflutter.so" {
                             crate::version::flutter(&data, &e.path, versions);
                         }
@@ -183,14 +260,14 @@ pub(crate) fn scan(
                     },
                 }
             };
-            NativeLibrary {
+            Ok(NativeLibrary {
                 path: e.path.clone(),
                 name: name.into(),
                 abi: abi.into(),
                 packed: e.packed,
                 unpacked: e.unpacked,
                 inspection,
-            }
+            })
         })
         .collect()
 }

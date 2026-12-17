@@ -85,7 +85,7 @@ fn unity(data: &[u8], bundle: bool) -> Option<String> {
     }
     Some(version.into())
 }
-fn hermes(data: &[u8]) -> Option<String> {
+pub(crate) fn hermes(data: &[u8]) -> Option<String> {
     if !data.starts_with(&0x1F1903C103BC1FC6u64.to_le_bytes()) {
         return None;
     }
@@ -130,10 +130,8 @@ pub(crate) fn scan(apk: &Apk<'_>, limits: Limits) -> Vec<VersionInfo> {
         ),
         ("assets/bin/Data/globalgamemanagers", "Unity"),
         ("assets/bin/Data/data.unity3d", "Unity"),
-        ("assets/index.android.bundle", "Hermes bytecode"),
     ] {
         let cap = match path {
-            "assets/index.android.bundle" => 48 << 20,
             "assets/bin/Data/globalgamemanagers" | "assets/bin/Data/data.unity3d" => 16 << 20,
             _ => 128,
         };
@@ -143,7 +141,7 @@ pub(crate) fn scan(apk: &Apk<'_>, limits: Limits) -> Vec<VersionInfo> {
         let label = match path {
             "assets/bin/Data/globalgamemanagers" => unity(&data, false),
             "assets/bin/Data/data.unity3d" => unity(&data, true),
-            "assets/index.android.bundle" => hermes(&data),
+
             _ => std::str::from_utf8(&data)
                 .ok()
                 .map(str::trim)

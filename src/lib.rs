@@ -10,7 +10,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod analysis;
 mod detect;
+mod explorer;
+mod job;
+pub use analysis::*;
+pub use explorer::Explorer;
+pub use job::*;
 mod manifest;
 mod native;
 mod react;
@@ -33,6 +39,9 @@ use std::{
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// Inspection stopped on caller request.
+    #[error("inspection cancelled")]
+    Cancelled,
     /// File access failed.
     #[error("cannot read input: {0}")]
     Io(#[from] io::Error),
@@ -114,6 +123,12 @@ impl Totals {
 pub struct Report {
     /// JSON layout version.
     pub schema_version: u32,
+    /// Grouped framework data and SDK hints.
+    pub explorer: Explorer,
+    /// Non-overlapping size buckets.
+    pub sizes: BTreeMap<SizeGroup, Totals>,
+    /// Per-ABI native edges.
+    pub graph: Vec<Dependency>,
     /// Entire file size including ZIP records and any signing block.
     pub apk_bytes: u64,
     /// Literal metadata from AndroidManifest.xml.
@@ -177,6 +192,10 @@ pub struct Inspector {
     pub max_library_bytes: u64,
     /// Total native payload budget, default 256 MiB.
     pub max_native_bytes: u64,
+    /// Approximate symbol storage budget. One library may consume up to one eighth.
+    pub max_symbols_bytes: usize,
+    /// UTF-8 JavaScript bytes to retain per bundle. Set to zero to omit source text.
+    pub js_preview_bytes: usize,
 }
 impl Default for Inspector {
     fn default() -> Self {
@@ -186,6 +205,8 @@ impl Default for Inspector {
             max_manifest_bytes: 8 << 20,
             max_library_bytes: 64 << 20,
             max_native_bytes: 256 << 20,
+            max_symbols_bytes: 32 << 20,
+            js_preview_bytes: 4096,
         }
     }
 }
@@ -200,6 +221,17 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<Report, Error> {
 impl Inspector {
     /// Read a local APK into a bounded buffer, then inspect it.
     pub fn inspect(&self, path: impl AsRef<Path>) -> Result<Report, Error> {
+        self.inspect_with(path, |_| true)
+    }
+    /// Return false from the callback to stop inspection at this checkpoint.
+    pub fn inspect_with(
+        &self,
+        path: impl AsRef<Path>,
+        mut progress: impl FnMut(Progress) -> bool,
+    ) -> Result<Report, Error> {
+        if !progress(Progress::Reading(0, 0)) {
+            return Err(Error::Cancelled);
+        }
         let file = File::open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -209,12 +241,29 @@ impl Inspector {
             return Err(Error::TooLarge(self.max_bytes));
         }
         let mut bytes = Vec::new();
-        file.take(self.max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        self.inspect_bytes(&bytes)
+        let mut reader = file.take(self.max_bytes.saturating_add(1));
+        let mut chunk = vec![0; 256 * 1024];
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+            if !progress(Progress::Reading(bytes.len() as u64, meta.len())) {
+                return Err(Error::Cancelled);
+            }
+        }
+        self.parse(&bytes, &mut progress)
     }
     /// Parse a complete APK slice. Reject ambiguous paths before matching rules.
     pub fn inspect_bytes(&self, bytes: &[u8]) -> Result<Report, Error> {
+        self.parse(bytes, &mut |_| true)
+    }
+    fn parse(
+        &self,
+        bytes: &[u8],
+        progress: &mut impl FnMut(Progress) -> bool,
+    ) -> Result<Report, Error> {
         let apk_bytes = bytes.len() as u64;
         if apk_bytes > self.max_bytes {
             return Err(Error::TooLarge(self.max_bytes));
@@ -243,6 +292,14 @@ impl Inspector {
         let mut abis = BTreeMap::<String, Totals>::new();
         let mut total = Totals::default();
         for member in apk.zip().entries() {
+            if member.ordinal() % 512 == 0
+                && !progress(Progress::Inventory(
+                    member.ordinal() as usize,
+                    apk.zip().len(),
+                ))
+            {
+                return Err(Error::Cancelled);
+            }
             let invalid = || Error::InvalidEntry(member.ordinal());
             let path = std::str::from_utf8(member.name()).map_err(|_| invalid())?;
             if member.duplicate_rank() != 0
@@ -292,37 +349,24 @@ impl Inspector {
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut detections = detect::detect(&entries);
         let mut components = version::scan(&apk, limits);
-        if detections
-            .iter()
-            .any(|d| d.technology == Technology::ReactNative)
-            && let Some(rn) = react::scan(&apk, limits, &entries)
-        {
-            components.push(rn);
-        }
-        if let Some(hbc) = components.iter().find(|c| c.component == "Hermes bytecode") {
-            if let Some(hit) = detections
-                .iter_mut()
-                .find(|d| d.technology == Technology::Hermes)
-            {
-                hit.evidence.push(hbc.source.clone());
-                hit.confidence = Confidence::Likely;
-            } else {
-                detections.push(Detection {
-                    technology: Technology::Hermes,
-                    confidence: Confidence::Possible,
-                    evidence: vec![hbc.source.clone()],
-                });
-                detections.sort_by_key(|d| d.technology);
-            }
-        }
-        let native = native::scan(
+        let explorer = explorer::scan(
             &apk,
-            &entries,
             limits,
-            self.max_library_bytes,
-            self.max_native_bytes,
+            &entries,
+            &mut detections,
             &mut components,
-        );
+            self.js_preview_bytes,
+            progress,
+        )?;
+        let native = native::scan(&apk, &entries, limits, self, progress, &mut components)?;
+        if !progress(Progress::Summarizing) {
+            return Err(Error::Cancelled);
+        }
+        let graph = analysis::graph(&native);
+        let sizes = analysis::sizes(&entries, &explorer)?;
+        if !progress(Progress::Complete) {
+            return Err(Error::Cancelled);
+        }
         components.sort_by(|a, b| (&a.component, &a.source).cmp(&(&b.component, &b.source)));
         let versions = components
             .iter()
@@ -330,7 +374,10 @@ impl Inspector {
             .map(|c| (c.source.clone(), c.version.clone()))
             .collect();
         Ok(Report {
-            schema_version: 2,
+            schema_version: 3,
+            explorer,
+            sizes,
+            graph,
             apk_bytes,
             manifest,
             entries,

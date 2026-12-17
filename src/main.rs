@@ -40,9 +40,15 @@ fn print_report(out: &mut impl Write, r: &Report, top: usize) -> io::Result<()> 
     }
     for d in &r.detections {
         writeln!(out, "  {} ({:?})", d.technology, d.confidence)?;
-        for s in &d.evidence {
-            writeln!(out, "    {}", s.escape_debug())?;
+        for (signal, s) in d.signals.iter().zip(&d.evidence) {
+            writeln!(out, "    {signal}: {}", s.escape_debug())?;
         }
+    }
+    for (sdk, paths) in &r.explorer.sdks {
+        writeln!(out, "SDK: {sdk} {paths:?}")?;
+    }
+    if !r.explorer.incomplete.is_empty() {
+        writeln!(out, "Incomplete probes: {}", r.explorer.incomplete.len())?;
     }
     if !r.components.is_empty() {
         writeln!(out, "\nComponent versions")?;
@@ -95,7 +101,11 @@ fn print_report(out: &mut impl Write, r: &Report, top: usize) -> io::Result<()> 
     }
     Ok(())
 }
-fn print_native(out: &mut impl Write, libs: &[&pulse_inspect::NativeLibrary]) -> io::Result<()> {
+fn print_native(
+    out: &mut impl Write,
+    libs: &[&pulse_inspect::NativeLibrary],
+    symbols: bool,
+) -> io::Result<()> {
     use pulse_inspect::NativeInspection::*;
     writeln!(out, "Native libraries: {}", libs.len())?;
     for n in libs {
@@ -126,6 +136,17 @@ fn print_native(out: &mut impl Write, libs: &[&pulse_inspect::NativeLibrary]) ->
                 }
                 if let Some(id) = &info.build_id {
                     writeln!(out, "  Build ID: {id}")?;
+                }
+                if symbols {
+                    for s in &info.imports {
+                        writeln!(out, "  Import: {}", s.escape_debug())?;
+                    }
+                    for s in &info.exports {
+                        writeln!(out, "  Export: {}", s.escape_debug())?;
+                    }
+                    if info.symbols_truncated {
+                        writeln!(out, "  Symbol list truncated")?;
+                    }
                 }
                 for dep in &info.needed {
                     writeln!(out, "  Needs: {}", dep.escape_debug())?;
@@ -190,10 +211,137 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .help("Select libraries directly depending on SONAME")
                 .requires("native"),
         )
+        .arg(
+            Arg::new("symbols")
+                .long("symbols")
+                .requires("native")
+                .action(ArgAction::SetTrue)
+                .help("Print dynamic imports and exports in text mode"),
+        )
+        .arg(
+            Arg::new("compare")
+                .long("compare")
+                .value_parser(value_parser!(PathBuf))
+                .value_name("NEW_APK")
+                .help("Compare with a newer APK"),
+        )
+        .arg(
+            Arg::new("explore")
+                .long("explore")
+                .action(ArgAction::SetTrue)
+                .help("List framework files, bundles and SDKs"),
+        )
+        .arg(
+            Arg::new("graph")
+                .long("graph")
+                .action(ArgAction::SetTrue)
+                .help("List per-ABI dependency edges"),
+        )
+        .arg(
+            Arg::new("sizes")
+                .long("sizes")
+                .action(ArgAction::SetTrue)
+                .help("Show disjoint size groups"),
+        )
+        .arg(
+            Arg::new("progress")
+                .long("progress")
+                .action(ArgAction::SetTrue)
+                .help("Show progress on stderr"),
+        )
+        .group(
+            clap::ArgGroup::new("view")
+                .args(["native", "compare", "explore", "graph", "sizes", "top"]),
+        )
+        .arg(
+            Arg::new("large-native")
+                .long("large-native")
+                .action(ArgAction::SetTrue)
+                .help("Allow 192 MiB per ELF and 768 MiB total for large engines"),
+        )
+        .arg(
+            Arg::new("full-js")
+                .long("full-js")
+                .requires("explore")
+                .action(ArgAction::SetTrue)
+                .help("Include recognized JS text up to the bundle input limits"),
+        )
         .get_matches();
-    let r = pulse_inspect::inspect(args.get_one::<PathBuf>("apk").expect("required argument"))?;
+    let mut inspector = pulse_inspect::Inspector::default();
+    if args.get_flag("full-js") {
+        inspector.js_preview_bytes = 48 << 20;
+    }
+    if args.get_flag("large-native") {
+        inspector.max_library_bytes = 192 << 20;
+        inspector.max_native_bytes = 768 << 20;
+        inspector.max_symbols_bytes = 128 << 20;
+    }
+    let read = |path: &PathBuf| {
+        inspector.inspect_with(path, |p| {
+            if args.get_flag("progress") {
+                let _ = writeln!(io::stderr(), "{p:?}");
+            }
+            true
+        })
+    };
+    let r = read(args.get_one::<PathBuf>("apk").expect("required argument"))?;
     let mut out = io::BufWriter::new(io::stdout().lock());
-    if args.get_flag("native") {
+    let json = args.get_flag("json");
+    if let Some(path) = args.get_one::<PathBuf>("compare") {
+        let diff = r.compare(&read(path)?);
+        if json {
+            serde_json::to_writer_pretty(&mut out, &diff)?;
+            writeln!(out)?;
+        } else {
+            writeln!(out, "{diff:#?}")?;
+        }
+    } else if args.get_flag("explore") {
+        if json {
+            serde_json::to_writer_pretty(&mut out, &r.explorer)?;
+            writeln!(out)?;
+        } else {
+            writeln!(out, "{:#?}", r.explorer)?;
+        }
+    } else if args.get_flag("sizes") {
+        if json {
+            serde_json::to_writer_pretty(&mut out, &r.sizes)?;
+            writeln!(out)?;
+        } else {
+            for (group, s) in &r.sizes {
+                writeln!(
+                    out,
+                    "{group:?}: {} files, {} packed / {} bytes",
+                    s.files, s.packed, s.unpacked
+                )?;
+            }
+        }
+    } else if args.get_flag("graph") {
+        if json {
+            serde_json::to_writer_pretty(
+                &mut out,
+                &serde_json::json!({"nodes":r.native.iter().map(|n|&n.path).collect::<Vec<_>>(),"edges":r.graph}),
+            )?;
+            writeln!(out)?;
+        } else {
+            for edge in &r.graph {
+                let target =
+                    edge.to
+                        .map(|i| r.native[i].path.as_str())
+                        .unwrap_or(if edge.ambiguous {
+                            "ambiguous"
+                        } else {
+                            "external or unresolved"
+                        });
+                writeln!(
+                    out,
+                    "{} -> {} ({})",
+                    r.native[edge.from].path.escape_debug(),
+                    edge.needed.escape_debug(),
+                    target.escape_debug()
+                )?;
+            }
+        }
+    } else if args.get_flag("native") {
         let libs: Vec<_> = r
             .native
             .iter()
@@ -211,7 +359,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             serde_json::to_writer_pretty(&mut out, &libs)?;
             writeln!(out)?;
         } else {
-            print_native(&mut out, &libs)?;
+            print_native(&mut out, &libs, args.get_flag("symbols"))?;
         }
     } else if args.get_flag("json") {
         serde_json::to_writer_pretty(&mut out, &r)?;
