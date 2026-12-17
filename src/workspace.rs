@@ -254,6 +254,9 @@ impl PulseInspect {
     /// Completed files remain if the operation is interrupted.
     pub fn export_queue(&mut self, paths: &[&str], dir: &Path) -> InspectResult<()> {
         std::fs::create_dir_all(dir)?;
+        // tempfile persists via Win32 APIs. Use a verbatim path for both ends of the rename.
+        #[cfg(windows)]
+        let dir = &dir.canonicalize()?;
         for (i, path) in paths.iter().enumerate() {
             self.config.emit(Stage::Batch(i, paths.len()))?;
             let mut temp = tempfile::NamedTempFile::new_in(dir)?;

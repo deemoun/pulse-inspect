@@ -154,6 +154,8 @@ fn backing(
             use sha2::{Digest, Sha256};
             let dir = dir.join("pulse-index-v1");
             io(std::fs::create_dir_all(&dir))?;
+            #[cfg(windows)]
+            let dir = io(dir.canonicalize())?;
             let mut hash = Sha256::new();
             hash.update(size.to_le_bytes());
             hash.update(crc.to_le_bytes());
@@ -303,6 +305,8 @@ fn backing(
     let cache = if let Backing::Cache(dir) = strategy {
         use sha2::{Digest, Sha256};
         io(std::fs::create_dir_all(&dir))?;
+        #[cfg(windows)]
+        let dir = io(dir.canonicalize())?;
         let mut digest = Sha256::new();
         digest.update(path.as_os_str().as_encoded_bytes());
         digest.update([0]);

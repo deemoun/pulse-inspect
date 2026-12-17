@@ -59,6 +59,14 @@ impl Catalog {
     }
     /// Atomically save derived data to a trusted local location. May contain application text.
     pub fn save(&self, path: &Path, apk: &[u8]) -> Result<()> {
+        #[cfg(windows)]
+        let path = &path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .join(path.file_name().ok_or("missing catalog filename")?);
         let mut f = tempfile::NamedTempFile::new_in(
             path.parent()
                 .filter(|p| !p.as_os_str().is_empty())
